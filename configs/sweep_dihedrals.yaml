@@ -1,0 +1,26 @@
+# eg-sweep — the (model x target x category x split x seed) localization + Delta-ell engine.
+# Legality: pair target on a no-pair model -> skipped; a model's OWN score -> self_score_trivial
+# (localizer only, never a reported Delta-ell); a cross-model score absent from a cache -> skipped.
+phase: phase2
+quantity: dihedrals
+split: synthsplit
+caches:
+  root: results/caches/synthdemo
+  models: [synth_small, synth_big]
+targets:
+  - helix_phase                       # LOAD-BEARING truth (circle)
+  - phi_psi                           # LOAD-BEARING truth (torus)
+  - rel_sasa                          # non-periodic double-dissociation control
+  # external scorer confidence (non-self -> the reported truth-vs-confidence Delta-ell):
+  - { name: conf, family: model_score, level: residue, isometry: monotone, producing_model: scorer }
+  # each model's OWN confidence (self -> self_score_trivial, localizer only, never a Delta-ell):
+  - { name: plddt, family: model_score, level: residue, isometry: monotone, producing_model: synth_small }
+  - { name: plddt, family: model_score, level: residue, isometry: monotone, producing_model: synth_big }
+categories:
+  - null
+  - { column: category_size, value: small, name: size_small }
+  - { column: category_size, value: large, name: size_large }
+covariates: [length, n_eff]
+facets: [category_size]
+nulls: 8
+bootstrap: 150

@@ -1,0 +1,26 @@
+# eg-freeze-splits — freeze a hashed, committed train/val/test split BEFORE any fit.
+# (plumbing contract #4). Clustering is done upstream (MMseqs2 / CATH); this only ASSIGNS
+# clusters to splits, hashes, and records confidently-wrong power.
+quantity: dihedrals
+spec:
+  name: dihedrals_mmseqs_time
+  method: mmseqs_time          # MMseqs2 <=30% identity INTERSECT deposition-date holdout
+  identity_threshold: 0.30
+  time_cutoff: "2023-01-01"    # clusters strictly post-cutoff -> test
+  params:
+    train_frac: 0.8
+    val_frac: 0.1
+    test_frac: 0.1
+    # covariate / facet NAMES are recorded, never used to split (a model score is refused).
+    covariates: [length, n_eff]
+    facets: [category_size, category_region]
+    cw_slice: { field: cw_candidate }   # confidently-wrong flag from annotation, never a model score
+# Provide items inline (a demo) or point at items_json. Each item needs id + cluster_id
+# (+ date for the time holdout). Real runs hand in the clustered chain table.
+items_json: null
+items:
+  - { id: d1, cluster_id: c0, date: "2021-06-01", length: 80,  n_eff: 120, cw_candidate: false }
+  - { id: d2, cluster_id: c0, date: "2021-06-02", length: 80,  n_eff: 120, cw_candidate: false }
+  - { id: d3, cluster_id: c1, date: "2024-03-01", length: 140, n_eff: 30,  cw_candidate: true }
+  - { id: d4, cluster_id: c2, date: "2022-11-01", length: 95,  n_eff: 300, cw_candidate: false }
+  - { id: d5, cluster_id: c3, date: "2024-07-01", length: 60,  n_eff: 12,  cw_candidate: true }

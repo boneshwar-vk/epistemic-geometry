@@ -1,0 +1,11 @@
+# eg-cache (REAL / GATED) — ESM3 seq-only (structure track OFF), caching BOTH confidence signals
+# (pLDDT and structure-token predictive entropy, M6). Needs the `full` extra + ESM3-open weights;
+# emits a GATED report until they are installed. Confirm the §13 boundary facts (RUN.md) first.
+quantity: dihedrals
+split: dihedrals_mmseqs_time
+# set split_path to the frozen split_manifest.json (eg-freeze-splits output) before a real run:
+split_path: null
+cache_root: data/activations/esm3
+model:
+  kind: esm3
+  forward_protocol: full_visible

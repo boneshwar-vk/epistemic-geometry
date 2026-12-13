@@ -31,7 +31,7 @@ import pandas as pd
 
 from ..util import MATH, STORE, as_math
 
-__all__ = ["CacheWriter", "CacheReader", "AlignResult"]
+__all__ = ["CacheWriter", "CacheReader", "AlignResult", "rows_from_run"]
 
 # Required identity/join columns always present in meta.parquet.
 _IDENTITY_COLS = ["global_row_index", "model", "chain_id", "auth_resi", "insertion_code",
@@ -418,6 +418,167 @@ def _normalize_token_map(token_map) -> dict:
                 out[ti] = {"auth_resi": v[1], "insertion_code": v[2],
                            "is_ligand": bool(v[3]), "is_modified": bool(v[4])}
     return out
+
+
+def _scalar(v):
+    """Coerce a 0-d / scalar ground-truth value to a plain Python scalar (or None if missing)."""
+    if v is None:
+        return None
+    a = np.asarray(v)
+    if a.ndim == 0:
+        f = a.item()
+    else:
+        f = a.reshape(-1)[0].item() if a.size else None
+    if isinstance(f, float) and not np.isfinite(f):
+        return None
+    return f
+
+
+def rows_from_run(out, ground_truth: dict | None = None, strip_special: bool = True):
+    """Join one chain's RunOutput to the (single_acts, pair_acts, meta_rows) ``add_chain`` expects.
+
+    This is the project's #1 silent-correctness guard (plumbing contract #1) centralised in ONE
+    place so no runner re-implements the token->residue join. Given a ``RunOutput`` (a ``TokenMap``
+    in ``out.tokens`` + per-token activations in ``out.single`` / ``out.pair`` + optional per-token
+    ``ground_truth``) it:
+
+      * strips special tokens (BOS/EOS/CLS) -- a special token is one that carries NO residue
+        (``auth_resi is None``) and is not a ligand -- when ``strip_special`` (default);
+      * keeps ligand / modified-residue tokens AS ROWS but FLAGS them (``is_ligand`` /
+        ``is_modified`` carried into meta) and attaches NO physical label to them -- exactly the
+        rows ``CacheReader.align`` later excludes from a residue match, never silently dropped;
+      * attaches each ``ground_truth`` column at the RESIDUE level (polymer residues only); a label
+        on a ligand/modified row would be a mis-join, so those are left null;
+      * stamps per-residue model scores from ``out.scores`` as provenance columns
+        ``score__<out.model>__<name>`` (only 1-D, per-token scores; a global score is skipped);
+      * ASSERTS the token->residue join is 1:1 -- the retained POLYMER residue keys
+        ``(chain_id, auth_resi, insertion_code)`` must be unique. A ligand exploded into many atom
+        rows sharing one residue key, a duplicated residue, or a bad insertion-code collapse is
+        caught HERE, at write time, rather than silently mis-joined downstream.
+
+    ``ground_truth`` maps a column name to a TOKEN-INDEXED array (length == ``out.n_tokens``); any
+    other length is refused (a length mismatch is itself a silent-join hazard). Returns
+    ``(single_acts, pair_acts, meta_rows)``; ``pair_acts`` is ``None`` unless ``out.pair`` holds the
+    dense interface-subset (all i<j) pairs ``add_chain`` reconstructs, else a clear error is raised.
+
+    Note: ``add_chain`` stamps a single ``chain_id`` onto every row, so call this once per chain.
+    """
+    tmap = getattr(out, "tokens", None)
+    if tmap is None:
+        raise ValueError("rows_from_run: RunOutput carries no token map (out.tokens is None).")
+    n_tok = int(out.n_tokens)
+    if len(tmap) != n_tok:
+        raise ValueError(
+            f"rows_from_run: token map length {len(tmap)} != out.n_tokens {n_tok} -- the "
+            "token<->residue join cannot be trusted."
+        )
+    if out.single is None:
+        raise ValueError("rows_from_run: RunOutput carries no single activations (out.single).")
+
+    chain = list(tmap.chain_id)
+    resi = list(tmap.auth_resi)
+    ins = list(tmap.insertion_code)
+    is_lig = list(tmap.is_ligand)
+    is_mod = list(tmap.is_modified)
+    tok_idx = list(tmap.token_index)
+
+    # ground-truth columns, strictly token-indexed (a length mismatch is a join hazard -> refuse)
+    gt: dict[str, np.ndarray] = {}
+    for k, v in (ground_truth or {}).items():
+        arr = np.asarray(v)
+        if arr.shape[0] != n_tok:
+            raise ValueError(
+                f"rows_from_run: ground_truth column {k!r} has length {arr.shape[0]} != "
+                f"n_tokens {n_tok}; ground truth must be TOKEN-indexed so it joins 1:1 to residues."
+            )
+        gt[k] = arr
+
+    # per-token model scores -> provenance-stamped columns (only per-residue 1-D score arrays)
+    sc: dict[str, np.ndarray] = {}
+    for name, v in (getattr(out, "scores", None) or {}).items():
+        arr = np.asarray(v)
+        if arr.ndim == 1 and arr.shape[0] == n_tok:
+            sc[f"score__{out.model}__{name}"] = arr
+
+    def _is_special(i: int) -> bool:
+        return bool(strip_special and (resi[i] is None) and (not is_lig[i]))
+
+    keep = [i for i in range(n_tok) if not _is_special(i)]
+
+    single_acts = {int(l): np.asarray(out.single[l])[keep] for l in out.single}
+
+    meta_rows: list[dict] = []
+    poly_keys: list[tuple] = []
+    for i in keep:
+        polymer = (not bool(is_lig[i])) and (not bool(is_mod[i]))
+        row = {
+            "token_index": tok_idx[i],
+            "chain_id": chain[i],
+            "auth_resi": resi[i],
+            "insertion_code": (ins[i] or ""),
+            "is_ligand": bool(is_lig[i]),
+            "is_modified": bool(is_mod[i]),
+        }
+        if polymer:
+            for k, arr in gt.items():
+                row[k] = _scalar(arr[i])
+            poly_keys.append((chain[i], resi[i], row["insertion_code"]))
+        else:
+            for k in gt:
+                row[k] = None  # a label on a ligand/modified row would be a mis-join
+        for col, arr in sc.items():
+            row[col] = _scalar(arr[i])
+        meta_rows.append(row)
+
+    # 1:1 join assertion (the silent-killer guard): polymer residue keys must be unique.
+    if len(poly_keys) != len(set(poly_keys)):
+        seen: set = set()
+        dups = sorted({k for k in poly_keys if (k in seen) or seen.add(k)})
+        raise ValueError(
+            "rows_from_run: token->residue join is NOT 1:1 -- the polymer residue key "
+            f"(chain_id, auth_resi, insertion_code) repeats for {dups[:5]}"
+            f"{' ...' if len(dups) > 5 else ''}. A ligand exploded into atom rows, a duplicated "
+            "residue, or a dropped insertion code would mis-join labels; fix the token map."
+        )
+
+    pair_acts = _pairs_from_run(out, keep, meta_rows)
+    return single_acts, pair_acts, meta_rows
+
+
+def _pairs_from_run(out, keep: list[int], meta_rows: list[dict]):
+    """Reconstruct the dense interface-subset pair activations ``add_chain`` expects, or None.
+
+    ``add_chain`` recomputes the pair set as all i<j combinations of the chain's INTERFACE residues
+    (``_interface_indices``), so the activations handed to it must be in exactly that order. We map
+    ``out.pair_index`` (token indices) onto the retained rows and reorder; if the provided pairs do
+    not densely cover that expected set, we refuse rather than write a mis-ordered pair store.
+    """
+    if getattr(out, "pair", None) is None:
+        return None
+    if getattr(out, "pair_index", None) is None:
+        raise ValueError("rows_from_run: out.pair present but out.pair_index is None.")
+    newpos = {old: k for k, old in enumerate(keep)}
+    iface = _interface_indices(meta_rows)
+    expected = [(iface[a], iface[b]) for a in range(len(iface)) for b in range(a + 1, len(iface))]
+    if not expected:
+        return None
+    prov: dict[tuple, int] = {}
+    pidx = np.asarray(out.pair_index)
+    for r in range(pidx.shape[0]):
+        ti, tj = int(pidx[r, 0]), int(pidx[r, 1])
+        if ti in newpos and tj in newpos:
+            i, j = newpos[ti], newpos[tj]
+            prov[(i, j) if i < j else (j, i)] = r
+    missing = [p for p in expected if p not in prov]
+    if missing:
+        raise NotImplementedError(
+            "rows_from_run: the provided pair activations do not form the dense interface-subset "
+            f"(all i<j) pair set CacheWriter.add_chain reconstructs ({len(missing)} of "
+            f"{len(expected)} expected pairs absent). Write custom pair sets through add_chain "
+            "directly with a matching interface flag."
+        )
+    order = [prov[p] for p in expected]
+    return {int(l): np.asarray(out.pair[l])[order] for l in out.pair}
 
 
 def _interface_indices(meta_rows: list[dict]) -> list[int]:

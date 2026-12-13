@@ -1,0 +1,54 @@
+name: ci
+
+# Weight-free CI: CPU only, NO torch / esm / boltz / matplotlib. The whole Plan-1 pipeline
+# (cache, splits, probes, dictionaries, controls, sweep, CLI) and the extended smoke run on
+# numpy + pandas + pyarrow alone. Figures fall back to a text rendering when matplotlib is absent.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  weight-free:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install weight-free deps (no torch / matplotlib)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy pandas pyarrow pytest
+          # install the package itself (registers the eg-* console scripts); deps already present
+          python -m pip install -e . --no-deps
+
+      - name: Assert the heavy deps are ABSENT (the core must import numpy-only)
+        run: |
+          python - <<'PY'
+          for mod in ("torch", "matplotlib", "esm", "boltz"):
+              try:
+                  __import__(mod); raise SystemExit(f"{mod} should NOT be installed in weight-free CI")
+              except ImportError:
+                  print(f"ok: {mod} absent")
+          import epistemic_geometry, epistemic_geometry.sweep, epistemic_geometry.cli  # import-clean
+          print("ok: epistemic_geometry imports with numpy/pandas alone")
+          PY
+
+      - name: Unit + integration tests
+        run: python -m pytest tests/ -q
+
+      - name: Extended smoke (the integration gate) via the eg-smoke console script
+        run: eg-smoke
+
+      - name: Extended smoke (direct, belt-and-braces)
+        run: python experiments/ext_smoke/run_ext_smoke.py

@@ -1,0 +1,6 @@
+# eg-persistence (GATED) — does a mid-layer edit survive the model's iterative generation to the
+# output? Runs first because it is most likely to fail and it gates the causal budget. Needs
+# weights + GPU + the interventions module; emits a GATED report until then.
+phase: phase1
+quantity: persistence
+split: synthsplit

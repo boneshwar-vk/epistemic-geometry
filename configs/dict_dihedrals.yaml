@@ -1,0 +1,14 @@
+# eg-dict — matched-BITS (not matched-width) comparison of a scalar TopK SAE, a Euclidean block,
+# and the fixed curved block at one layer. Curved beats flat only at equal description length.
+phase: phase1
+quantity: dict
+split: synthsplit
+cache_root: results/caches/synthdemo
+model: synth_small
+layer: 1
+target: helix_phase        # isometry 'circle' -> adds a CircularBlock to the comparison
+width: 24
+k: 4
+n_groups: 8
+b: 2
+l0: 2

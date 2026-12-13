@@ -1,0 +1,11 @@
+# eg-probe-atlas — the per-layer "which layers encode X" map (the Phase-1 headline deliverable).
+phase: phase1
+quantity: dihedrals
+split: synthsplit
+caches:
+  root: results/caches/synthdemo
+  models: [synth_small, synth_big]
+targets: [helix_phase, phi_psi, rel_sasa]
+categories: [null]
+nulls: 8
+bootstrap: 150

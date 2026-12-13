@@ -10,7 +10,9 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "project authors" }]
-dependencies = ["numpy>=1.24"]
+# The weight-free pipeline (cache, splits, probes, dictionaries, controls, sweep, CLI, the smoke)
+# needs numpy + pandas + pyarrow only. torch/matplotlib/etc. stay OPTIONAL extras.
+dependencies = ["numpy>=1.24", "pandas>=2.0", "pyarrow>=12.0"]
 
 [project.optional-dependencies]
 # Phase 0 needs only numpy. Later phases add these (kept optional so the skeleton installs cleanly).
@@ -21,7 +23,24 @@ full = [
   "mdtraj>=1.9",        # backbone dihedrals / SASA from structures
   "biotite>=0.40",      # structure / DSSP handling
   "geoopt>=0.5",        # manifold (sphere / torus) parameterizations — control baselines only
+  "pyyaml>=6.0",        # YAML configs for the CLI verbs
 ]
+# Figures are optional: viz falls back to plot-data + an ASCII rendering when matplotlib is absent.
+viz = ["matplotlib>=3.7"]
+# YAML configs for the CLI (JSON configs always work without this).
+cli = ["pyyaml>=6.0"]
+
+[project.scripts]
+eg-freeze-splits = "epistemic_geometry.cli.main:freeze_splits"
+eg-cache = "epistemic_geometry.cli.main:cache"
+eg-probe-atlas = "epistemic_geometry.cli.main:probe_atlas"
+eg-truthconf = "epistemic_geometry.cli.main:truthconf"
+eg-dict = "epistemic_geometry.cli.main:dict_cmd"
+eg-sweep = "epistemic_geometry.cli.main:sweep"
+eg-atlas-table = "epistemic_geometry.cli.main:atlas_table"
+eg-persistence = "epistemic_geometry.cli.main:persistence"
+eg-wraparound = "epistemic_geometry.cli.main:wraparound"
+eg-smoke = "epistemic_geometry.cli.main:smoke"
 
 [tool.setuptools.packages.find]
 where = ["src"]

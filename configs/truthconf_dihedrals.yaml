@@ -1,0 +1,19 @@
+# eg-truthconf — the truth-vs-confidence leg: Delta-ell between a TRUTH coordinate and a model
+# CONFIDENCE. A model's own score is self_score_trivial (circular); the reported Delta-ell uses a
+# non-self confidence. Delta-ell < 0 == truth stored SHALLOWER than the model's confidence.
+phase: phase2
+quantity: truthconf
+split: synthsplit
+caches:
+  root: results/caches/synthdemo
+  models: [synth_small, synth_big]
+targets:
+  - helix_phase
+  - phi_psi
+  - { name: conf, family: model_score, level: residue, isometry: monotone, producing_model: scorer }
+  - { name: plddt, family: model_score, level: residue, isometry: monotone, producing_model: synth_small }
+  - { name: plddt, family: model_score, level: residue, isometry: monotone, producing_model: synth_big }
+categories: [null]
+covariates: [length, n_eff]
+nulls: 8
+bootstrap: 150

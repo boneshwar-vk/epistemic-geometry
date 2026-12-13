@@ -1,0 +1,16 @@
+# eg-cache (WEIGHT-FREE demo) — build a planted SyntheticAdapter cache through CacheWriter +
+# rows_from_run. The real ESM3/Boltz-2 path uses model.kind: esm3 / boltz2 (GATED until weights).
+quantity: dihedrals
+split: synthsplit
+split_hash: "demo-unfrozen"     # a real run passes split_path to a frozen, hashed split
+cache_root: results/caches/synthdemo
+n_tokens: 300
+n_clusters: 8
+model:
+  kind: synthetic
+  name: synth_small
+  n_layers: 6
+  truth_layer: 1                # truth SHALLOW
+  score_layer: 4                # confidence DEEP  => Delta-ell < 0
+  d_single: 16
+  seed: 0

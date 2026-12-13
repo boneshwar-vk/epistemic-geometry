@@ -1,0 +1,5 @@
+# eg-wraparound (GATED) — the wrap-around causal dose-response: steer the recovered coordinate a
+# full 2*pi and check return-to-baseline (metrics.wrap_closure). Needs weights + GPU; GATED.
+phase: phase3
+quantity: wraparound
+split: synthsplit

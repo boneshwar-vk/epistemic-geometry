@@ -1,0 +1,15 @@
+# eg-cache (WEIGHT-FREE demo) — a SECOND model with a DIFFERENT layer count (cross-model Delta-ell).
+quantity: dihedrals
+split: synthsplit
+split_hash: "demo-unfrozen"
+cache_root: results/caches/synthdemo
+n_tokens: 340
+n_clusters: 8
+model:
+  kind: synthetic
+  name: synth_big
+  n_layers: 9
+  truth_layer: 2
+  score_layer: 6
+  d_single: 16
+  seed: 1
