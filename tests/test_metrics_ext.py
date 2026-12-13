@@ -143,13 +143,31 @@ def test_depth_star_flat_degenerate_is_neutral_not_shallow():
     assert metrics.peak_prominence(late) > 0.5
 
 
-def test_depth_star_tie_and_plateau_use_midpoint():
-    # Two equal maxima (symmetric bimodal) -> the midpoint, not the first peak.
-    bimodal = {0: 0.0, 1: 0.5, 2: 1.0, 3: 0.5, 4: 0.0, 5: 0.5, 6: 1.0, 7: 0.5, 8: 0.0}
-    assert abs(metrics.depth_star(bimodal, 9) - 0.5) < 0.02
-    # A flat top-plateau -> its midpoint (a saturation-like reading), not its shallow edge.
+def test_depth_star_is_commitment_onset_not_peak_or_plateau_mean():
+    # depth* is the COMMITMENT (saturation-onset) depth -- the earliest depth where decodability
+    # reaches ~90% of its asymptote -- NOT the argmax peak and NOT the plateau midpoint. This is
+    # the keystone fix (review A#1 / C-R4): the old argmax+plateau-mean estimator read LATE for
+    # any rising-then-saturating curve and so manufactured delta_ell < 0 from curve SHAPE.
+
+    # (a) A curve that SATURATES EARLY then plateaus high to the end: commitment is EARLY, even
+    #     though the argmax sits at the far plateau. The old estimator returned ~1.0 here; onset
+    #     must be shallow.
+    early_sat = {0: 0.05, 1: 0.55, 2: 0.95, 3: 1.0, 4: 1.0, 5: 1.0, 6: 1.0, 7: 1.0, 8: 1.0}
+    assert metrics.depth_star(early_sat, 9) < 0.35          # commits at the rise, not the plateau
+
+    # (b) A sharp peak that only rises LATE commits LATE -- the estimator still orders onsets.
+    late_sat = {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.05, 4: 0.2, 5: 0.6, 6: 0.95, 7: 1.0, 8: 1.0}
+    assert metrics.depth_star(late_sat, 9) > 0.6
+    assert metrics.depth_star(early_sat, 9) < metrics.depth_star(late_sat, 9)
+
+    # (c) A rise to a flat TOP-plateau reads the RISE, not the plateau midpoint (~0.5) or end.
     plateau = {0: 0.0, 1: 0.3, 2: 0.7, 3: 1.0, 4: 1.0, 5: 1.0, 6: 0.7, 7: 0.3, 8: 0.0}
-    assert abs(metrics.depth_star(plateau, 9) - 0.5) < 0.02
+    d_plateau = metrics.depth_star(plateau, 9)
+    assert 0.25 < d_plateau < 0.45                          # the rise (~0.37), not 0.5
+
+    # (d) A symmetric bimodal commits at the FIRST reach of near-max, not the midpoint.
+    bimodal = {0: 0.0, 1: 0.5, 2: 1.0, 3: 0.5, 4: 0.0, 5: 0.5, 6: 1.0, 7: 0.5, 8: 0.0}
+    assert metrics.depth_star(bimodal, 9) < 0.35            # first peak (~0.22), not 0.5
 
 
 def _depth_star_flat_kernel(by_layer, L):

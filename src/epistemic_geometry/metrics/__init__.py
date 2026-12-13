@@ -532,69 +532,84 @@ def peak_prominence(by_layer: dict) -> float:
     return float(spread / (spread + mad + 1e-12))
 
 
-def depth_star(by_layer: dict, L: int) -> float:
-    """Fractional depth of the decodability peak (M1), robust to per-layer noise, ties,
-    flat/degenerate curves, and the choice of smoothing kernel.
+def depth_star(by_layer: dict, L: int, frac: float = 0.9) -> float:
+    """COMMITMENT / saturation-onset depth (M1): the earliest fractional depth at which a
+    quantity's decodability first reaches `frac` of the way from its baseline to its asymptote.
 
-    `by_layer` maps raw layer index -> decodability score; `L` is the model's layer count.
-    The curve is smoothed with a symmetric (location-preserving) 3-point kernel, then the peak
-    is located with EXPLICIT flat/tie handling:
+    This is the estimand the plan (plan_1_complete.md 5.3/5.4) always promised -- "commitment /
+    saturation depth" -- NOT a decodability *peak*. The distinction is the whole ball game and
+    was the headline-threatening bug found in review:
 
-      * Perfectly flat / degenerate curve (spread == 0): returns the NEUTRAL midpoint 0.5.
-        A constant decodability profile has no localized peak; returning 0.5 (never the
-        shallow end) stops a non-decodable OR decodable-everywhere target from masquerading as
-        an 'early' peak and manufacturing a negative `delta_ell` in the headline direction.
-        The OLD estimator used `argmax`, which returns the FIRST index on a tie and so mapped
-        every flat curve to depth 0.0 -- a systematic thumb on the scale toward delta_ell < 0.
-      * Near-tie / top-plateau: the peak is the MEAN index of all layers within a small
-        tolerance of the max (so a flat top-plateau -> its midpoint, a saturation-like
-        reading), not the first such layer.
-      * A single sharp peak is refined to sub-layer resolution by parabolic interpolation.
+      The OLD estimator returned the smoothed-curve ARGMAX (with a plateau->mean-index rule).
+      For a monotone-SATURATING curve (rises, then plateaus high) the argmax sits at the LAST
+      layer, and the plateau rule drifted broad plateaus toward 0.5 -- so for essentially any
+      rising-then-flat score the peak read LATE, manufacturing `delta_ell < 0` from curve SHAPE
+      rather than from anything epistemic. A commitment-ONSET estimator instead asks *where does
+      the signal become (nearly) fully available*, which is what "the model commits X at depth l"
+      means, and it distinguishes onset from plateau-end: a curve that reaches 90% of its
+      asymptote at layer 2 then plateaus to layer 10 commits at ~2, not ~10.
 
-    Returns the peak's fractional depth `l* / (L - 1)` in [0, 1]; a later peak gives a larger
-    value. Operates entirely in FRACTIONAL depth (raw layer indices are mapped through the
-    model's own layer count), so it is commensurable across models with different L. Pair with
-    `peak_prominence` to grey out degenerate cells.
+    Both the truth leg and the score leg go through the SAME onset estimator, so there is no
+    built-in asymmetry: `delta_ell < 0` genuinely means truth commits SHALLOWER than the
+    confidence signal, not that one curve shape was read differently from the other.
+
+    Definition (robust to per-layer noise and smoothing kernel):
+      * smooth with the symmetric 3-point kernel; `baseline = min(sm)`, `asymptote = max(sm)`.
+      * `spread = asymptote - baseline`; if `spread <= 0` the curve is flat/degenerate -> return
+        the NEUTRAL midpoint 0.5 (never the shallow end), and grey the cell out upstream via
+        `peak_prominence`.
+      * `threshold = baseline + frac * spread`; `depth*` = the FIRST left-to-right crossing of
+        `threshold`, linearly interpolated between the bracketing layers for sub-layer
+        resolution. (A curve already above threshold at layer 0 -- e.g. a decreasing curve, i.e.
+        the quantity is available from the start -- commits at ~0.)
+
+    Returns fractional depth `l* / (L - 1)` in [0, 1]. Operates in FRACTIONAL depth, but note
+    (review R1): fractional depth is only commensurable WITHIN an architecture; cross-model
+    comparison of `depth*` is qualitative, not a subtractable number. `frac` is exposed so the
+    paper can report sign-robustness across the commitment threshold.
     """
     layers, _, sm = _depth_smooth(by_layer)
     n = len(sm)
     denomL = max(int(L) - 1, 1)
     if n == 1:
         return float(np.clip(layers[0] / denomL, 0.0, 1.0))
-    vmax = float(sm.max())
-    spread = vmax - float(sm.min())
+    baseline = float(sm.min())
+    asymptote = float(sm.max())
+    spread = asymptote - baseline
     if spread <= 0.0:
-        # flat / degenerate: no localized peak -> neutral midpoint, never the shallow end.
+        # flat / degenerate: no commitment point -> neutral midpoint, never the shallow end.
         return 0.5
-    # explicit near-tie / plateau handling (replaces argmax's first-index / shallow bias):
-    # average the indices of ALL layers within a small tolerance of the smoothed max.
-    tol = 1e-9 + 1e-3 * spread
-    near = np.where(sm >= vmax - tol)[0]
-    if near.size > 1:
-        peak_idx = float(near.mean())
+    threshold = baseline + float(np.clip(frac, 0.0, 1.0)) * spread
+    # first left-to-right index at or above threshold = onset of commitment.
+    above = np.where(sm >= threshold)[0]
+    i = int(above[0])
+    if i == 0:
+        onset_idx = 0.0  # already committed at the first cached layer
     else:
-        i = int(near[0])
-        peak_idx = float(i)
-        if 0 < i < n - 1:
-            denom = sm[i - 1] - 2 * sm[i] + sm[i + 1]
-            if denom < 0:  # concave -> genuine interior peak
-                delta = 0.5 * (sm[i - 1] - sm[i + 1]) / denom
-                peak_idx = i + float(np.clip(delta, -1.0, 1.0))
-    peak_layer = float(np.interp(peak_idx, np.arange(n, dtype=MATH), layers))
-    return float(np.clip(peak_layer / denomL, 0.0, 1.0))
+        # linear interpolation of the crossing between layer i-1 (below) and i (>=threshold)
+        lo_v, hi_v = float(sm[i - 1]), float(sm[i])
+        t = 0.0 if hi_v == lo_v else (threshold - lo_v) / (hi_v - lo_v)
+        onset_idx = (i - 1) + float(np.clip(t, 0.0, 1.0))
+    onset_layer = float(np.interp(onset_idx, np.arange(n, dtype=MATH), layers))
+    return float(np.clip(onset_layer / denomL, 0.0, 1.0))
 
 
-def delta_ell(truth_by_layer: dict, score_by_layer: dict, L: int) -> float:
-    """Depth gap in fractional depth (M1): depth*(truth) - depth*(score).
+def delta_ell(truth_by_layer: dict, score_by_layer: dict, L: int, frac: float = 0.9) -> float:
+    """WITHIN-MODEL depth gap in fractional depth (M1): depth*(truth) - depth*(score), where
+    depth* is the COMMITMENT-onset depth (see `depth_star`).
 
-    Negative when the truth coordinate peaks EARLIER (shallower) than the model's
-    self-confidence signal; positive when truth peaks later. Both peaks are located
-    with `depth_star` on the SAME layer count `L`.
+    Negative when the physical truth coordinate commits EARLIER (shallower) than the confidence
+    signal; positive when truth commits later. Both onsets are located with `depth_star` on the
+    SAME layer count `L` and the same `frac`.
 
-    Caveat: `delta_ell` is only meaningful when BOTH curves have a localized peak. A flat /
-    degenerate curve contributes `depth_star = 0.5` (the neutral midpoint), so the gap no
-    longer collapses to a spurious strong-negative value -- but such a cell should still be
-    GREYED OUT upstream using `peak_prominence(truth_by_layer)` and
-    `peak_prominence(score_by_layer)` (plan 5.3), not reported as a headline Delta-ell.
+    SCOPE (review R1/R3, resolved in plan_1_critique_and_revision 3.1): this is a WITHIN-
+    architecture statistic. depth* is only commensurable within one stack, so `delta_ell` must
+    be subtracted only when truth and score are read from the SAME model's layers. A cross-model
+    "gap" (truth in model A minus a confidence signal borrowed from model B) is reported only
+    qualitatively, never as this subtraction.
+
+    `delta_ell` is only meaningful when BOTH curves have a localized commitment (not flat): a
+    flat curve contributes depth* = 0.5, but such a cell must still be GREYED OUT upstream via
+    `peak_prominence` (plan 5.3), not reported as a headline Delta-ell.
     """
-    return depth_star(truth_by_layer, L) - depth_star(score_by_layer, L)
+    return depth_star(truth_by_layer, L, frac=frac) - depth_star(score_by_layer, L, frac=frac)
