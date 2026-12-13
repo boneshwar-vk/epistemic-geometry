@@ -252,8 +252,49 @@ def cmd_probe_atlas(args) -> int:
     return 0
 
 
+def _truthconf_c3_report(res) -> str:
+    """Markdown body for the C3 assembler leg: GO verdict + paired-DeLong + geometry numbers."""
+    rp = res.res_paired
+    def _f(x):
+        return "nan" if not (isinstance(x, (int, float)) and x == x) else f"{x:+.4f}"
+    return (
+        "## Truth-vs-confidence assembler (C3) -- GO verdict\n\n"
+        f"**{res.go_reason}**\n\n"
+        "The load-bearing control is the two-heads-on-one-latent null (`ang_2h`): a large `ang_obs` "
+        "alone is NOT evidence, since random high-d subspaces are near-orthogonal "
+        f"(random-null mean={res.random_null['mean']:.3f} rad).\n\n"
+        "### Geometry (truth plane vs confidence direction)\n\n"
+        f"- observed principal angle `ang_obs` = {res.ang_obs:.4f} rad\n"
+        f"- two-heads-on-one-latent null `ang_2h` = {res.ang_2h:.4f} rad\n"
+        f"- angle gap (ang_obs - ang_2h) = {res.angle_gap:+.4f} rad; bootstrap "
+        f"CI=[{res.angle_gap_ci[0]:+.4f}, {res.angle_gap_ci[1]:+.4f}]\n"
+        f"- random-subspace null (context): mean={res.random_null['mean']:.3f}, "
+        f"p5={res.random_null['p5']:.3f}, p95={res.random_null['p95']:.3f} rad\n"
+        f"- **GO_geometry = {res.go_geometry}** (requires gap CI lower bound > 0)\n\n"
+        "### Money (confidently-wrong ROC; paired DeLong, same cases)\n\n"
+        f"- AUROC trust residual (a) = {res.auroc_r:.4f} vs AUROC confidence (b) = {res.auroc_c:.4f}\n"
+        f"- delta (a - b) = {_f(rp['delta'])}, CI=[{_f(rp['ci_lo'])}, {_f(rp['ci_hi'])}], "
+        f"p_one_sided = {_f(rp['p_one_sided'])}\n"
+        f"- confidently-wrong slice: n_cw = {res.n_cw} positives / {res.slice_n} slice "
+        f"(m={rp['m']}, n={rp['n']})\n"
+        f"- confidence-matched separation (supporting) = {res.matched_auroc:.4f}\n"
+        f"- **GO_money = {res.go_money}** (delta>0 AND ci_lo>0 AND p_one_sided<alpha, powered; "
+        "fails closed on NaN / empty slice)\n\n"
+        f"### Overall: **GO = {res.go}** (GO_geometry AND GO_money)\n"
+    )
+
+
 def cmd_truthconf(args) -> int:
-    """The truth-vs-confidence leg = the Delta-ell between a truth and a model-score target."""
+    """The truth-vs-confidence leg.
+
+    Two modes, chosen by the config:
+      * C3 ASSEMBLER (preferred when the config declares ``confidence_col`` and ``atypical_col``
+        plus a ``truth_col`` and ``layer``): read X at that layer from the cache and run
+        `truthconf.assemble_truth_vs_confidence_from_cache`, reporting the GO verdict with the
+        paired-DeLong numbers and the geometry (ang_obs vs ang_2h).
+      * FALLBACK (otherwise, unchanged): the Delta-ell leg between a truth and a model-score target
+        via ``run_sweep``.
+    """
     from epistemic_geometry.sweep import run_sweep
     from epistemic_geometry import viz
     cfg = load_config(args.config)
@@ -263,6 +304,29 @@ def cmd_truthconf(args) -> int:
                           cfg.get("split", "synthsplit"), cfg, results_root=args.results_root,
                           split_path=cfg.get("split_path"))
     ctx.bind_caches(readers)  # M1: hard-stop unless every cache was built under the frozen split
+
+    # --- C3 assembler branch: only when the config declares the C3 fields -------------------- #
+    if cfg.get("confidence_col") and cfg.get("atypical_col") and cfg.get("truth_col") \
+            and (cfg.get("layer") is not None):
+        from epistemic_geometry.truthconf import assemble_truth_vs_confidence_from_cache
+        model = cfg.get("model") or next(iter(readers))
+        reader = readers[model]
+        res = assemble_truth_vs_confidence_from_cache(
+            reader, layer=int(cfg["layer"]), truth_col=cfg["truth_col"],
+            confidence_col=cfg["confidence_col"], atypical_col=cfg["atypical_col"],
+            split_train=cfg.get("split_train", "train"), split_test=cfg.get("split_test", "test"),
+            cluster_col=cfg.get("cluster_col", "cluster_id"),
+            hi_conf_quantile=cfg.get("hi_conf_quantile", 0.75),
+            atypical_quantile=cfg.get("atypical_quantile", 0.75),
+            n_random_null=cfg.get("n_random_null", 200), n_boot=cfg.get("n_boot", 500),
+            alpha=cfg.get("alpha", 0.05), seed=ctx.seeds[0], min_cw=cfg.get("min_cw", 10))
+        ctx.add_meta(c3_assembler=res.as_dict(), model=model, layer=int(cfg["layer"]))
+        ctx.finish(_truthconf_c3_report(res), title="truthconf (C3 assembler)")
+        print(f"[eg-truthconf] C3 assembler: GO={res.go} "
+              f"(geometry={res.go_geometry}, money={res.go_money}); {ctx.run_dir}")
+        return 0
+
+    # --- fallback: the existing Delta-ell leg (unchanged) ------------------------------------ #
     res = run_sweep(readers, targets, categories=_categories_from_config(cfg),
                     split=cfg.get("split", "synthsplit"), seeds=ctx.seeds,
                     nulls=cfg.get("nulls", 20), bootstrap=cfg.get("bootstrap", 200),
