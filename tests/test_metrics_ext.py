@@ -4,6 +4,7 @@ import os
 import sys
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 from epistemic_geometry import metrics  # noqa: E402
@@ -265,6 +266,122 @@ def test_betti_does_not_overclaim_torus():
                 0.45 * np.cos(T2).ravel(), 0.45 * np.sin(T2).ravel()]   # distinct radii
     b = metrics.betti(tor, maxdim=2)
     assert b[1] >= 1                                         # the honest, documented case
+
+
+def test_delong_test_paired_aucs_match_independent_auroc():
+    # The paired statistic's point AUCs must equal the independent rank-based auroc() for
+    # BOTH predictors, exactly (shared midrank bookkeeping, not a separate estimator).
+    rng = np.random.default_rng(101)
+    N = 200
+    labels = (rng.random(N) < 0.5).astype(int)
+    a = rng.normal(0.4, 1.0, N)
+    b = rng.normal(0.0, 1.0, N)
+    r = metrics.delong_test_paired(a, b, labels)
+    assert abs(r["auroc_a"] - metrics.auroc(a, labels)) < 1e-9
+    assert abs(r["auroc_b"] - metrics.auroc(b, labels)) < 1e-9
+    assert abs(r["delta"] - (r["auroc_a"] - r["auroc_b"])) < 1e-12
+    assert r["m"] == int((labels == 1).sum()) and r["n"] == int((labels == 0).sum())
+
+
+def test_delong_test_paired_dominant_candidate_is_significant():
+    # A candidate that separates the classes well vs a near-chance baseline, on the SAME cases.
+    rng = np.random.default_rng(202)
+    m = n = 60
+    a = np.r_[rng.normal(3.0, 1.0, m), rng.normal(0.0, 1.0, n)]     # strong separator
+    b = rng.normal(0.0, 1.0, m + n)                                  # near chance
+    labels = np.r_[np.ones(m), np.zeros(n)].astype(int)
+    r = metrics.delong_test_paired(a, b, labels)
+    assert r["delta"] > 0.0
+    assert r["ci_lo"] > 0.0
+    assert r["p_one_sided"] < 0.01
+    # one-sided and two-sided are consistent for a positive, strongly-significant delta
+    assert r["p_two_sided"] <= 2.0 * r["p_one_sided"] + 1e-12
+
+
+def test_delong_test_paired_identical_predictors_are_nan_not_zero():
+    # Identical predictors -> delta exactly 0, variance exactly 0. The guard must emit NaN
+    # (never p=0.0 manufacturing significance, never p=1.0), so the GO gate fails closed.
+    rng = np.random.default_rng(303)
+    labels = (rng.random(120) < 0.5).astype(int)
+    a = rng.normal(0.0, 1.0, 120)
+    r = metrics.delong_test_paired(a, a.copy(), labels)
+    assert r["delta"] == 0.0
+    assert r["se"] == 0.0
+    for k in ("z", "p_one_sided", "p_two_sided", "ci_lo", "ci_hi"):
+        assert np.isnan(r[k]), k
+    # same cases, scores_a passed twice literally
+    r2 = metrics.delong_test_paired(a, a, labels)
+    assert r2["se"] == 0.0 and np.isnan(r2["p_one_sided"])
+
+
+def test_delong_test_paired_degenerate_single_class_and_shape_guard():
+    rng = np.random.default_rng(404)
+    a = rng.normal(size=50)
+    b = rng.normal(size=50)
+    for labels in (np.ones(50, dtype=int), np.zeros(50, dtype=int)):   # m==0 then n==0 branch
+        r = metrics.delong_test_paired(a, b, labels)                   # must not raise
+        assert r["auroc_a"] == 0.5 and r["auroc_b"] == 0.5
+        assert r["delta"] == 0.0 and r["se"] == 0.0
+        for k in ("z", "p_one_sided", "p_two_sided", "ci_lo", "ci_hi"):
+            assert np.isnan(r[k]), k
+    rfull = metrics.delong_test_paired(a, b, np.ones(50, dtype=int))
+    assert rfull["m"] == 50 and rfull["n"] == 0
+    # shape mismatch must raise ValueError (never silently truncate)
+    with pytest.raises(ValueError):
+        metrics.delong_test_paired(a, b, np.r_[np.ones(25), np.zeros(26)].astype(int))
+    with pytest.raises(ValueError):
+        metrics.delong_test_paired(a, b[:49], np.r_[np.ones(25), np.zeros(25)].astype(int))
+
+
+def test_delong_test_paired_se_matches_paired_bootstrap():
+    # EXPERT CHECK: the analytic DeLong SE of the AUC DIFFERENCE (which includes the cross
+    # term -2*cov[0,1]) must match an independent paired, case-level bootstrap SE. A common
+    # bug drops the correlation and overstates the SE; that bug fails this test.
+    SEED = 424242
+    rng = np.random.default_rng(SEED)
+    m = n = 120
+    tpos = rng.normal(0.8, 1.0, m)           # shared latent ranking per case...
+    tneg = rng.normal(0.0, 1.0, n)
+    latent = np.r_[tpos, tneg]
+    labels = np.r_[np.ones(m), np.zeros(n)].astype(int)
+    a = latent + 0.6 * rng.normal(size=m + n)   # two noisy-but-related predictors on SAME cases
+    b = latent + 0.6 * rng.normal(size=m + n)
+    r = metrics.delong_test_paired(a, b, labels)
+
+    N = m + n
+    B = 2500
+    rb = np.random.default_rng(777)
+    boot = np.empty(B, dtype=float)
+    for i in range(B):
+        s = rb.integers(0, N, N)             # resample CASES (keeps a_i, b_i, label_i together)
+        boot[i] = metrics.auroc(a[s], labels[s]) - metrics.auroc(b[s], labels[s])
+    boot_se = float(np.std(boot, ddof=1))
+    rel = abs(r["se"] - boot_se) / boot_se
+    assert rel < 0.15, f"analytic se {r['se']:.5f} vs bootstrap se {boot_se:.5f} (rel {rel:.3f})"
+
+
+def test_delong_test_paired_correlation_reduces_variance():
+    # Positively-correlated predictors on shared cases: the cross term must be POSITIVE and
+    # the difference variance must be STRICTLY below the independent-sum approximation
+    # cov[0,0]+cov[1,1]. This is why the paired test is more powerful than comparing two
+    # independent single-ROC CIs (which implicitly assume cov[0,1]==0).
+    rng = np.random.default_rng(555)
+    m = n = 150
+    latent = np.r_[rng.normal(0.9, 1.0, m), rng.normal(0.0, 1.0, n)]
+    labels = np.r_[np.ones(m), np.zeros(n)].astype(int)
+    a = latent + 0.5 * rng.normal(size=m + n)
+    b = latent + 0.5 * rng.normal(size=m + n)
+    r = metrics.delong_test_paired(a, b, labels)
+
+    auc_a, v10a, v01a, mm, nn = metrics._delong_components(a, labels)
+    auc_b, v10b, v01b, _, _ = metrics._delong_components(b, labels)
+    S10 = np.cov(np.vstack([v10a, v10b]), ddof=1)
+    S01 = np.cov(np.vstack([v01a, v01b]), ddof=1)
+    cov = S10 / mm + S01 / nn
+    var_delta = cov[0, 0] + cov[1, 1] - 2.0 * cov[0, 1]
+    assert cov[0, 1] > 0.0                                   # predictors positively correlated
+    assert var_delta < cov[0, 0] + cov[1, 1]                 # correlation shrinks the variance
+    assert abs(r["se"] ** 2 - var_delta) < 1e-12             # reported se^2 IS this var_delta
 
 
 def _run_all():

@@ -8,6 +8,8 @@ All functions operate on numpy arrays and take radians for angles.
 """
 from __future__ import annotations
 
+from math import erf
+
 import numpy as np
 
 from epistemic_geometry.util import MATH, as_math, rng_for
@@ -32,6 +34,7 @@ __all__ = [
     "principal_angles_random_null",
     "wrap_closure",
     "delong_ci",
+    "delong_test_paired",
     "betti",
     "depth_star",
     "peak_prominence",
@@ -372,6 +375,45 @@ def _norm_ppf(p: float) -> float:
            (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1)
 
 
+def _norm_cdf(z: float) -> float:
+    """Forward standard-normal CDF Phi(z) via math.erf (no scipy).
+
+    `_norm_ppf` is the INVERSE CDF; p-values need the forward CDF, so this is its
+    companion: Phi(z) = 0.5 * (1 + erf(z / sqrt(2))).
+    """
+    return 0.5 * (1.0 + erf(float(z) / np.sqrt(2.0)))
+
+
+def _delong_components(scores: np.ndarray, labels: np.ndarray) -> tuple:
+    """Fast-DeLong structural components for ONE predictor on binary labels.
+
+    Returns `(auc, v10, v01, m, n)`: the DeLong AUC point estimate (clipped to [0,1]),
+    the per-positive structural components `v10` (length m = #positives) and per-negative
+    components `v01` (length n = #negatives), and the class counts. Positives are
+    `labels == 1`, negatives `labels == 0`, concatenated in order `[pos, neg]` so the
+    midranks match `delong_ci` exactly. A degenerate class (m == 0 or n == 0) returns
+    `(0.5, empty, empty, m, n)`. Shared by `delong_ci` (single-ROC CI) and
+    `delong_test_paired` (correlated two-ROC covariance), guaranteeing both read the AUC
+    and its variance components from identical midrank bookkeeping.
+    """
+    scores = as_math(scores)
+    labels = np.asarray(labels).astype(int)
+    pos = scores[labels == 1]
+    neg = scores[labels == 0]
+    m, n = len(pos), len(neg)
+    if m == 0 or n == 0:
+        return 0.5, np.empty(0, dtype=MATH), np.empty(0, dtype=MATH), m, n
+    tx = _midrank(pos)
+    ty = _midrank(neg)
+    tz = _midrank(np.concatenate([pos, neg]))
+    tzx, tzy = tz[:m], tz[m:]
+    auc = float(tzx.sum() / m - (m + 1) / 2.0) / n
+    v10 = (tzx - tx) / n          # structural components over positives
+    v01 = 1.0 - (tzy - ty) / m    # structural components over negatives
+    auc = float(min(max(auc, 0.0), 1.0))
+    return auc, v10, v01, m, n
+
+
 def delong_ci(scores: np.ndarray, labels: np.ndarray, alpha: float = 0.05) -> tuple:
     """AUROC with a DeLong confidence interval: returns `(auroc, lo, hi)`.
 
@@ -381,29 +423,89 @@ def delong_ci(scores: np.ndarray, labels: np.ndarray, alpha: float = 0.05) -> tu
     confidently-wrong slice. A degenerate class returns `(0.5, 0.0, 1.0)`; perfect
     separation (zero variance) collapses the interval to the point estimate.
     """
-    scores = as_math(scores)
-    labels = np.asarray(labels).astype(int)
-    pos = scores[labels == 1]
-    neg = scores[labels == 0]
-    m, n = len(pos), len(neg)
+    auc, v10, v01, m, n = _delong_components(scores, labels)
     if m == 0 or n == 0:
         return 0.5, 0.0, 1.0
-    tx = _midrank(pos)
-    ty = _midrank(neg)
-    tz = _midrank(np.concatenate([pos, neg]))
-    tzx, tzy = tz[:m], tz[m:]
-    auc = float(tzx.sum() / m - (m + 1) / 2.0) / n
-    v10 = (tzx - tx) / n          # structural components over positives
-    v01 = 1.0 - (tzy - ty) / m    # structural components over negatives
     s10 = np.var(v10, ddof=1) if m > 1 else 0.0
     s01 = np.var(v01, ddof=1) if n > 1 else 0.0
     var = s10 / m + s01 / n
-    auc = float(min(max(auc, 0.0), 1.0))
     if var <= 0.0:
         return auc, auc, auc
     z = _norm_ppf(1.0 - alpha / 2.0)
     half = z * np.sqrt(var)
     return auc, float(max(0.0, auc - half)), float(min(1.0, auc + half))
+
+
+def delong_test_paired(scores_a: np.ndarray, scores_b: np.ndarray, labels: np.ndarray,
+                       alpha: float = 0.05) -> dict:
+    """One- and two-sided DeLong test that AUROC(scores_a) > AUROC(scores_b) on the SAME
+    labeled cases (fast-DeLong correlated-ROC covariance). scores larger = more positive;
+    labels binary (1=positive). 'a' is the candidate (trust residual), 'b' the baseline
+    (confidence head).
+
+    This is the CORRELATED-ROC comparison: because both AUCs are estimated on the same
+    cases, their estimators are dependent and the variance of the difference must subtract
+    `2*cov(auc_a, auc_b)`. Comparing two independent single-ROC confidence intervals (e.g.
+    two `delong_ci` calls) ignores that covariance and is the WRONG, underpowered test.
+
+    Returns a dict with keys: "auroc_a", "auroc_b", "delta" (= a - b), "se" (SE of the
+    difference, >=0), "z", "p_one_sided" (P(delta<=0) under H0 = 1 - Phi(z)), "p_two_sided",
+    "ci_lo", "ci_hi" ((1-alpha) Wald CI on delta), "m" (#positive), "n" (#negative).
+
+    Guard doctrine ("never manufacture significance"): a degenerate class, a non-positive /
+    non-finite SE, or identical predictors (delta 0, var 0) yield z and all p-values and the
+    CI as NaN -- never p=1.0 and never p=0.0 -- so the downstream GO gate (delta>0 AND
+    ci_lo>0 AND p_one_sided<alpha) correctly fails closed.
+    """
+    scores_a = as_math(scores_a)
+    scores_b = as_math(scores_b)
+    labels = np.asarray(labels).astype(int)
+    if scores_a.shape[0] != labels.shape[0] or scores_b.shape[0] != labels.shape[0]:
+        raise ValueError(
+            "delong_test_paired: scores_a, scores_b, labels must have equal length "
+            f"(got {scores_a.shape[0]}, {scores_b.shape[0]}, {labels.shape[0]})")
+
+    auc_a, v10_a, v01_a, m, n = _delong_components(scores_a, labels)
+    auc_b, v10_b, v01_b, m_b, n_b = _delong_components(scores_b, labels)
+    # m, n are identical across predictors because the labels are shared (m == m_b, n == n_b).
+
+    nan = float("nan")
+    if m == 0 or n == 0:
+        return {
+            "auroc_a": 0.5, "auroc_b": 0.5,
+            "delta": 0.0, "se": 0.0,
+            "z": nan, "p_one_sided": nan, "p_two_sided": nan,
+            "ci_lo": nan, "ci_hi": nan,
+            "m": int(m), "n": int(n),
+        }
+
+    delta = float(auc_a - auc_b)
+
+    # fast-DeLong correlated covariance of (auc_a, auc_b):
+    #   S10 = 2x2 cov (ddof=1) of the per-positive components, S01 = same over negatives.
+    S10 = np.cov(np.vstack([v10_a, v10_b]), ddof=1) if m > 1 else np.zeros((2, 2), dtype=MATH)
+    S01 = np.cov(np.vstack([v01_a, v01_b]), ddof=1) if n > 1 else np.zeros((2, 2), dtype=MATH)
+    cov = S10 / m + S01 / n                 # 2x2 covariance matrix of (auc_a, auc_b)
+    var_delta = float(cov[0, 0] + cov[1, 1] - 2.0 * cov[0, 1])
+    se = float(np.sqrt(var_delta)) if (var_delta > 0.0 and np.isfinite(var_delta)) else 0.0
+
+    if se > 0.0 and np.isfinite(se):
+        z = delta / se
+        p_one_sided = 1.0 - _norm_cdf(z)              # small => a beats b
+        p_two_sided = 2.0 * (1.0 - _norm_cdf(abs(z)))
+        zc = _norm_ppf(1.0 - alpha / 2.0)
+        half = zc * se
+        ci_lo, ci_hi = delta - half, delta + half
+    else:
+        z = p_one_sided = p_two_sided = ci_lo = ci_hi = nan
+
+    return {
+        "auroc_a": float(auc_a), "auroc_b": float(auc_b),
+        "delta": delta, "se": se,
+        "z": float(z), "p_one_sided": float(p_one_sided), "p_two_sided": float(p_two_sided),
+        "ci_lo": float(ci_lo), "ci_hi": float(ci_hi),
+        "m": int(m), "n": int(n),
+    }
 
 
 def betti(points: np.ndarray, maxdim: int = 2) -> tuple:
