@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Unit tests for epistemic_geometry.truthconf (the C3 assembler).
+"""Unit tests for epistemic_geometry.truthconf (the C3 assembler), hardened edition.
 
-Small, deterministic, PLANTED arrays with known ground truth: the GO case must fire, EACH null
-(two-heads-on-one-latent, confidence independent of truth) must return GO False, the money leg must
-FAIL CLOSED on an empty confidently-wrong slice, and the gauges must be fit on TRAIN only (no test
-leakage). Pure numpy; runnable with pytest or directly.
+Small, deterministic PLANTED arrays. Confidence = legitimate(truth, in-plane) + unwarranted(u,
+out-of-plane); the confidently-wrong label is EXOGENOUS (a function of ``u``, never of the recovered
+angle) except where we deliberately test the exogeneity guard. Asserts: the GO case fires; the
+two-heads-on-one-latent null fails on geometry AND money; a truth-derived label is REFUSED by the
+exogeneity guard; an exogenous-but-unrelated label is not significant (type-I); fail-closed on an
+empty/degenerate slice; gauges fit on TRAIN only; the geometry point lies inside its own CI.
 """
 import os
 import sys
@@ -21,50 +23,59 @@ def _sigmoid(x):
     return 1.0 / (1.0 + np.exp(-x))
 
 
-def _plant(mode, coupling=0.5, n=4000, d=8, amp=1.5, noise=0.4, seed=0):
-    """Plant a truth angle in a 2-D subspace and a confidence latent in an ORTHOGONAL direction.
+def _std(x):
+    x = np.asarray(x, dtype=float)
+    return (x - x.mean()) / (x.std() + 1e-9)
 
-    mode == 'go'        : confidence partially coupled to truth typicality (via the orthogonal
-                          score direction) -> a genuine second axis.
-    mode == 'two_heads' : confidence := sigmoid(2 cos theta), a PURE function of truth (one latent,
-                          two heads) -> no second axis.
-    mode == 'rho0'      : confidence independent of truth -> trust residual carries no extra signal.
+
+def _plant(mode, n=5000, d=8, amp=1.5, noise=0.4, seed=0):
+    """Plant a truth angle in a 2-D subspace and an UNWARRANTED latent ``u`` in an ORTHOGONAL
+    direction. Confidence mixes a legitimate (truth) part and the unwarranted part; the exogenous
+    confidently-wrong label marks high ``u``.
+
+    mode == 'go'               : confidence = sigmoid(1.5 cos th + 1.3 u); label = high u -> a
+                                 genuine out-of-plane trust axis the residual recovers.
+    mode == 'two_heads'        : confidence = sigmoid(2 cos th) (NO u) -> one latent, two heads.
+    mode == 'type1_unrelated'  : confidence has u, but the label is a random permutation (exogenous
+                                 yet unrelated to the residual) -> must not fire.
+    mode == 'label_not_exo'    : confidence has u, but the label is derived from the TRUTH angle ->
+                                 the exogeneity guard must refuse it.
     Returns (X_tr, X_te, theta_tr, theta_te, c_tr, c_te, atypical_te) on a deterministic 60/40 split.
     """
     rng = np.random.default_rng(seed)
-    Q, _ = np.linalg.qr(rng.standard_normal((d, 3)))          # cols 0,1 = truth plane; col 2 = score
+    Q, _ = np.linalg.qr(rng.standard_normal((d, 3)))          # cols 0,1 = truth plane; col 2 = u dir
     theta = rng.uniform(0.0, 2.0 * np.pi, n)
-    typ = 0.5 * (1.0 + np.cos(theta))
-    typ_n = (typ - typ.mean()) / (typ.std() + 1e-9)
-    eps = rng.standard_normal(n)
+    u = _std(rng.standard_normal(n))                          # unwarranted, ⟂ truth plane
+    truth_sig = np.stack([np.cos(theta), np.sin(theta)], 1) @ Q[:, :2].T * amp
+    score_sig = u[:, None] * Q[:, 2][None, :] * amp
+    X = truth_sig + score_sig + noise * rng.standard_normal((n, d))
+    y_over = (u >= np.quantile(u, 0.75)).astype(float)        # exogenous confident errors (high u)
+
     if mode == "go":
-        s = coupling * typ_n + np.sqrt(1.0 - coupling ** 2) * eps
-        c = _sigmoid(1.2 * s)
+        c, y = _sigmoid(1.5 * np.cos(theta) + 1.3 * u), y_over
     elif mode == "two_heads":
-        s = eps
-        c = _sigmoid(2.0 * np.cos(theta))
-    elif mode == "rho0":
-        s = eps
-        c = _sigmoid(1.2 * eps)
+        c, y = _sigmoid(2.0 * np.cos(theta)), y_over
+    elif mode == "type1_unrelated":
+        c, y = _sigmoid(1.5 * np.cos(theta) + 1.3 * u), rng.permutation(y_over)
+    elif mode == "label_not_exo":
+        c = _sigmoid(1.5 * np.cos(theta) + 1.3 * u)
+        y = (np.cos(theta) <= np.quantile(np.cos(theta), 0.25)).astype(float)
     else:
         raise ValueError(mode)
-    truth_sig = np.stack([np.cos(theta), np.sin(theta)], 1) @ Q[:, :2].T * amp
-    score_sig = s[:, None] * Q[:, 2][None, :] * amp
-    X = truth_sig + score_sig + noise * rng.standard_normal((n, d))
-    atypical = -np.cos(theta)                                  # high (atypical) near theta = pi
+
     k = int(round(n * 0.6))
     tr = np.arange(k)
     te = np.arange(k, n)
-    return X[tr], X[te], theta[tr], theta[te], c[tr], c[te], atypical[te]
+    return X[tr], X[te], theta[tr], theta[te], c[tr], c[te], y[te]
 
 
 def _run(mode, **kw):
     args = _plant(mode)
-    return assemble_truth_vs_confidence(*args, n_random_null=50, n_boot=200, seed=0, min_cw=10, **kw)
+    return assemble_truth_vs_confidence(*args, n_boot=200, seed=0, min_cw=10, min_auroc=0.60, **kw)
 
 
 # --------------------------------------------------------------------------- #
-# the GO case fires
+# the GO case fires (geometry held-out + de-tilted money)
 # --------------------------------------------------------------------------- #
 def test_go_case_fires():
     r = _run("go")
@@ -72,47 +83,55 @@ def test_go_case_fires():
     assert r.go is True, r.go_reason
     assert r.go_geometry is True, f"geometry should be distinct: {r.go_reason}"
     assert r.go_money is True, f"money should be significant: {r.go_reason}"
-    # geometry: observed confidence direction MORE separated from the truth plane than one-latent null
-    assert r.ang_obs > r.ang_2h
-    assert r.angle_gap_ci[0] > 0.0                             # bootstrap lower CI of the gap > 0
-    # money: trust residual beats confidence on the confidently-wrong slice
-    assert r.res_paired["delta"] > 0.0
+    assert r.exogenous_ok is True
+    # geometry: confidence has held-out out-of-plane structure; point lies INSIDE its own CI
+    assert r.rho_perp_ci[0] > 0.0
+    assert r.rho_perp_ci[0] <= r.rho_perp <= r.rho_perp_ci[1] + 1e-9
+    # money: trust residual clears the absolute bar AND beats the FAIRLY-ORIENTED confidence baseline
+    assert r.auroc_r_lo > 0.60
+    assert r.auroc_c_fair >= 0.5                               # baseline is fairly oriented
+    assert r.auroc_r > r.auroc_c_fair
     assert r.res_paired["ci_lo"] > 0.0
-    assert r.res_paired["p_one_sided"] < 0.05
-    assert r.auroc_r > r.auroc_c
     assert r.n_cw >= 10 and (r.slice_n - r.n_cw) >= 10        # powered
 
 
 # --------------------------------------------------------------------------- #
-# each null returns GO False
+# each null returns GO False, each for its designed reason
 # --------------------------------------------------------------------------- #
 def test_null_two_heads_on_one_latent_not_go():
     r = _run("two_heads")
     assert r.go is False
-    # the KEY control: geometry must FAIL because confidence lives in the truth plane
+    # KEY control: no held-out out-of-plane confidence structure -> geometry fails
     assert r.go_geometry is False, f"two-heads geometry wrongly passed: {r.go_reason}"
-    assert abs(r.ang_obs - r.ang_2h) < 0.15                   # ang_obs ~= ang_2h
+    assert not (r.rho_perp_ci[0] > 0.0)
+    # and the trust residual carries no extra signal -> money fails the absolute bar
     assert r.go_money is False
 
 
-def test_null_rho0_independent_not_significant():
-    r = _run("rho0")
+def test_null_type1_unrelated_label_not_significant():
+    r = _run("type1_unrelated")
     assert r.go is False
-    # type-I control: trust residual must NOT beat confidence when confidence carries no truth info
-    assert r.go_money is False, f"rho0 money wrongly fired: {r.go_reason}"
-    delta = r.res_paired["delta"]
-    p1 = r.res_paired["p_one_sided"]
-    assert (not np.isfinite(p1)) or (p1 >= 0.05) or (delta <= 0.0)
+    assert r.exogenous_ok is True                             # label IS exogenous (just unrelated)
+    assert r.go_money is False, f"type-I money wrongly fired: {r.go_reason}"
+
+
+def test_null_label_not_exogenous_is_refused():
+    """A confidently-wrong label derived from the truth coordinate must be REFUSED (else the trust
+    residual, which lives in the truth basis, predicts it tautologically)."""
+    r = _run("label_not_exo")
+    assert r.exogenous_ok is False, f"guard failed to catch a truth-derived label: r2={r.label_angle_r2}"
+    assert r.go_money is False
+    assert r.go is False
 
 
 # --------------------------------------------------------------------------- #
 # fail closed
 # --------------------------------------------------------------------------- #
 def test_fail_closed_empty_confidently_wrong_slice():
-    """No atypical positives in the slice -> paired DeLong NaN -> money (and GO) False, never True."""
+    """No positives in the slice -> paired DeLong NaN -> money (and GO) False, never True."""
     args = list(_plant("go"))
-    args[6] = np.zeros_like(args[6])                          # no atypical cases anywhere
-    r = assemble_truth_vs_confidence(*args, n_random_null=20, n_boot=50, seed=0)
+    args[6] = np.zeros_like(args[6])                          # no confidently-wrong cases anywhere
+    r = assemble_truth_vs_confidence(*args, n_boot=50, seed=0)
     assert r.n_cw == 0
     assert r.go_money is False
     assert r.go is False
@@ -120,41 +139,29 @@ def test_fail_closed_empty_confidently_wrong_slice():
 
 
 def test_fail_closed_never_true_on_degenerate_slice():
-    """A hi-confidence slice that is all-positive (no negatives) is also unpowered -> not GO."""
+    """An all-positive slice (no negatives) is unpowered -> not GO."""
     args = list(_plant("go"))
-    args[6] = np.ones_like(args[6])                           # everything atypical -> no negatives
-    r = assemble_truth_vs_confidence(*args, n_random_null=20, n_boot=50, seed=0)
+    args[6] = np.ones_like(args[6])
+    r = assemble_truth_vs_confidence(*args, n_boot=50, seed=0)
     assert r.go_money is False
     assert r.go is False
 
 
 # --------------------------------------------------------------------------- #
-# leakage safety: gauges fit on TRAIN only
+# leakage safety: the TRAIN-fit gauges do not move when the TEST set is swapped
 # --------------------------------------------------------------------------- #
 def test_leakage_safety_gauges_fit_on_train_only():
-    """The truth plane, the trust model beta and therefore the geometry POINT estimates depend only
-    on TRAIN: swapping in an independently drawn TEST set (same TRAIN) must leave ang_obs, ang_2h and
-    beta bit-identical. If any test data leaked into a gauge fit, these would move.
-    """
-    a_train_only = _plant("go", seed=0)
-    other = _plant("go", seed=999)                            # a different draw (different test)
-    swapped = (a_train_only[0], other[1], a_train_only[2], other[3],
-               a_train_only[4], other[5], other[6])
-    r1 = assemble_truth_vs_confidence(*a_train_only, n_random_null=20, n_boot=50, seed=0)
-    r2 = assemble_truth_vs_confidence(*swapped, n_random_null=20, n_boot=50, seed=0)
+    """The truth plane, trust-model beta and the descriptive TRAIN-fit angles depend only on TRAIN:
+    swapping in an independently drawn TEST set (same TRAIN) leaves ang_obs, ang_2h and beta
+    bit-identical. (rho_perp is a held-out TEST quantity and is EXPECTED to change.)"""
+    base = _plant("go", seed=0)
+    other = _plant("go", seed=999)
+    swapped = (base[0], other[1], base[2], other[3], base[4], other[5], other[6])
+    r1 = assemble_truth_vs_confidence(*base, n_boot=50, seed=0)
+    r2 = assemble_truth_vs_confidence(*swapped, n_boot=50, seed=0)
     assert r1.ang_obs == pytest.approx(r2.ang_obs, abs=1e-12)
     assert r1.ang_2h == pytest.approx(r2.ang_2h, abs=1e-12)
     assert np.allclose(r1.beta, r2.beta, atol=1e-12)
-
-
-# --------------------------------------------------------------------------- #
-# the random-subspace null is context-only (near-orthogonal by construction)
-# --------------------------------------------------------------------------- #
-def test_random_null_is_near_orthogonal_context():
-    r = _run("go")
-    # random high-d subspaces are near pi/2 apart; this is why raw orthogonality is NOT evidence.
-    assert r.random_null["mean"] > 1.0
-    assert r.random_null["p5"] <= r.random_null["mean"] <= r.random_null["p95"]
 
 
 def test_as_dict_is_jsonish():
@@ -162,15 +169,16 @@ def test_as_dict_is_jsonish():
     d = r.as_dict()
     assert d["go"] is True
     assert isinstance(d["beta"], list) and isinstance(d["res_paired"], dict)
-    assert set(["ang_obs", "ang_2h", "angle_gap", "go_geometry", "go_money", "go"]).issubset(d)
+    assert {"rho_perp", "rho_perp_ci", "go_geometry", "go_money", "go",
+            "exogenous_ok", "auroc_r_lo", "auroc_c_fair"}.issubset(d)
 
 
 # --------------------------------------------------------------------------- #
 # cache-backed wrapper reads the right columns
 # --------------------------------------------------------------------------- #
 def test_from_cache_wrapper_reads_columns():
-    """`assemble_truth_vs_confidence_from_cache` must read X at a layer and the truth/confidence/
-    atypical columns from the meta DataFrame, matching a direct call."""
+    """`assemble_truth_vs_confidence_from_cache` reads X at a layer and the truth/confidence/atypical
+    columns from the meta DataFrame, matching a direct call; the atypical column is EXOGENOUS."""
     import pandas as pd
 
     X_tr, X_te, th_tr, th_te, c_tr, c_te, atyp_te = _plant("go")
@@ -179,15 +187,15 @@ def test_from_cache_wrapper_reads_columns():
         def read_single(self, layer, split_tag=None):
             if split_tag == "train":
                 meta = pd.DataFrame({"theta": th_tr, "conf": c_tr,
-                                     "atyp": -np.cos(th_tr), "cluster_id": np.arange(len(th_tr)) % 10})
+                                     "cluster_id": np.arange(len(th_tr)) % 10})
                 return X_tr, meta
-            meta = pd.DataFrame({"theta": th_te, "conf": c_te,
-                                 "atyp": atyp_te, "cluster_id": np.arange(len(th_te)) % 10})
+            meta = pd.DataFrame({"theta": th_te, "conf": c_te, "atyp": atyp_te,
+                                 "cluster_id": np.arange(len(th_te)) % 10})
             return X_te, meta
 
     r = assemble_truth_vs_confidence_from_cache(
         _FakeReader(), layer=0, truth_col="theta", confidence_col="conf", atypical_col="atyp",
-        n_random_null=20, n_boot=50, seed=0, min_cw=10)
+        n_boot=80, seed=0, min_cw=10)
     assert r.go is True, r.go_reason
 
 

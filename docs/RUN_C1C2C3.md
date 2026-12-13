@@ -1,10 +1,20 @@
 # RUN_C1C2C3.md — weights-time runbook for the causal triad
 
 The re-centered thesis (see `../All-atom.../docs/research-plan/plan_1_critique_and_revision.md §3`):
-the paper stands on **C1 identity up to isometry → C2 causal wrap-around → C3 trust axis /
+the paper stands on **C1 identity up to isometry · C2 causal wrap-around · C3 trust axis /
 confidently-wrong**. The layer-depth law (Δℓ) is a *within-architecture supporting* analysis, not
 the headline. This runbook is the ordered, gated procedure to run once real weights land. Shared
 setup (freeze split, cache, boundary facts, numerics) is in `RUN.md §1,§3` — not repeated here.
+
+**Novelty ranking (two-reviewer verdict — LEAD WITH C2).** By defensible novelty the load-bearing
+order is **C2 (periodic causal closure) > C1 (gauge-free identity) > C3-correlational**. The
+trust-residual-beats-confidence result (C3-correlational) is a *transfer* of a known LLM finding and
+is the most scoopable leg; the genuine differentiators are (i) the truth axis is an **exogenous
+physical continuous coordinate identifiable up to isometry** (a dihedral / ΔG), not a binary
+correctness label or an SAE feature, and (ii) **continuous periodic-closure steering** in a
+structure model (no prior art). Frame the paper around the *causal closure*, not the ROC. The
+honest call: strong **workshop** paper on the correlational branch alone; **main-conference** only if
+C2 closure + the C3 2×2 dissociation land on a real model (i.e. only if G2 persistence survives).
 
 **Prime directive — cheapest-first, de-risk the most-likely death first.** C1 and the
 *correlational* half of C3 are probe-only (no steering, no GPU budget). The *causal* halves (C2 and
@@ -15,27 +25,33 @@ minimum-publishable paper.
 
 Freeze every threshold below in the pre-registration BEFORE the first real fit.
 
-### Implementation status — what is wired TODAY vs what you must build (read first)
-The re-centering landed in the **primitives and the plan**, not yet in the **drivers**. Before
-weights, close the gaps marked ⚠ so the GO/NO-GO logic is tested on synthetic planted signals first.
+### Implementation status — what is wired TODAY vs what is weights-pending (read first)
+The weight-free drivers and their adversarial GO/NO-GO self-tests are now BUILT and green; what
+remains needs real activations + GPU.
 - **C1 identity** — ✅ wired. `circular_corr_up_to_isometry_split`/`toroidal_corr_split` drive the
   probe engine and the dictionary identity frontier (`identity_frontier`/`frontier_dominance`,
-  exercised by `experiments/dict_frontier`). ⚠ `eg-probe-atlas` currently emits only the
-  localization heatmap — add the explicit "identity beats null by ≥0.15" GO verdict line to its report.
-- **C2 wrap-around** — ⚠ primitives only. `wrap_closure` and `betti` are unit-tested but have **no
-  caller**; `eg-wraparound` is an honest GATED stub (needs steering + weights). Build a synthetic
-  planted-loop harness that feeds a known closed loop through `wrap_closure` and a known T² through
-  `betti` BEFORE weights, so a wiring/topology bug surfaces on CPU, not at GPU time.
-- **C3 truth ⟂ confidence** — ⚠ **NOT assembled by any verb.** `principal_angles`/
-  `principal_angles_random_null`/`delong_ci` have zero non-test callers; `trust_residual` is called
-  only by the pre-re-centering `experiments/mpu0_truth_vs_confidence`, which uses a 0.15 threshold
-  (not a significance test) and plain `auroc` (not `delong_ci`). `eg-truthconf` as written runs the
-  **demoted Δℓ leg**, not the C3 triad. Two things must be built: (a) a `eg-truthconf` (or new verb)
-  that assembles principal-angle-vs-both-nulls + trust-residual + the confidently-wrong ROC on a
-  synthetic plant; (b) the **paired/correlated DeLong test** for two ROCs on the same cases — only
-  the single-ROC `delong_ci` exists, and comparing two overlapping single-ROC CIs is the wrong,
-  underpowered test for the money claim at ~45–55 cases.
+  exercised by `experiments/dict_frontier`). ⚠ minor: `eg-probe-atlas` emits the localization heatmap
+  but not yet an explicit "identity beats null by ≥0.15" GO verdict line in its report.
+- **C2 wrap-around** — ✅ weight-free harness. `experiments/triad_smoke` plants a closing loop and an
+  OUT-AND-BACK decoy and proves PATH closure (winding + `betti` on the *actual swept trajectory*)
+  catches what the endpoint-only `wrap_closure` is fooled by. `eg-wraparound` remains an honest GATED
+  stub for the real steering (needs weights + the `interventions` module); it must use path closure,
+  not the endpoint gap.
+- **C3 trust axis** — ✅ assembled + hardened. `truthconf.assemble_truth_vs_confidence` (and
+  `eg-truthconf`'s C3 branch) run the full leg; `delong_test_paired` is the correct correlated-ROC
+  test (covariance cross-term independently Monte-Carlo-verified). The assembler now: gates geometry
+  on **held-out out-of-plane confidence predictivity** (point inside its own CI, overfit-robust), not
+  a raw angle; **refuses non-exogenous labels** (a confidently-wrong label that is a function of the
+  recovered angle is circular); compares the trust residual against a **fairly-oriented, full-range
+  confidence baseline** and an **absolute AUROC(r) threshold**, not a slice-crippled baseline; and
+  fits `c_hat` on a **K-harmonic** basis so a one-latent-read-nonlinearly confidence cannot masquerade
+  as a second axis. `experiments/triad_smoke` asserts GO only for a genuine exogenous second axis and
+  NO-GO for two-heads / non-exogenous-label / unrelated-label / well-calibrated.
 - **Δℓ depth law** — ✅ fully wired (`eg-sweep`, ext-smoke), but demoted to within-arch support.
+- **Weights-pending:** real activations through the adapters; G2 persistence; C2 real steering; the
+  C3 2×2 causal dissociation; an exogenous confidently-wrong signal (predicted≠deposited φ/ψ or ΔG
+  error) powered to ~45–55 cases; and a STRONG C3 baseline (a trained correctness/linear probe and
+  model entropy, not only the confidence head).
 
 ---
 
@@ -83,25 +99,39 @@ eg-dict        --config configs/dict_dihedrals.yaml          # SAE vs curved blo
 - **NO-GO →** if no block recovers the coordinate above the margin, the project has no headline;
   stop and report the negative. C1 is the load-bearing claim.
 
-## Step 3 — C3 TRUTH ⟂ CONFIDENCE, correlational half  (probe-only; the money figure)
+## Step 3 — C3 TRUST AXIS, correlational half  (probe-only; config declares the C3 fields)
 ```bash
-eg-truthconf --config configs/truthconf_dihedrals.yaml       # principal angles + trust residual + ROC
+eg-truthconf --config configs/truthconf_c3.yaml   # C3 branch: set truth_col, confidence_col, atypical_col, layer
 ```
-Needs `U_truth` (Step 2) and `U_conf` (predicts held-out pLDDT / structure-token entropy). Produces:
-1. **Principal angle** `U_truth` vs `U_conf`, tested against the random-null **and** the
-   two-heads-on-one-latent null (both must be cleared — the second guards against "any two heads look
-   orthogonal").
-2. **Confidence-matched-pair separation:** on inputs matched for the model's confidence, the truth
-   coordinate still separates typical vs atypical physics.
-3. **Confidently-wrong ROC (Fig 3, the hook):** the **trust residual** (confidence not explained by
-   the truth coordinate) flags confidently-wrong cases with **higher AUROC than the confidence head
-   alone** — DeLong CI, cluster bootstrap. This is the slice powered at Step 1.
-- The model's OWN score is `self_score_trivial` (localizer only, never a reported number); the
-  reported confidence leg is external/borrowed (review R3) — enforced in code.
-- **GO:** principal angle clears both nulls; trust-residual AUROC > confidence-head AUROC with the CI
-  excluding 0 (DeLong). **NO-GO →** report the separation without the ROC claim (Track-B / underpowered).
+`truthconf.assemble_truth_vs_confidence` from `U_truth` (Step 2), a confidence scalar `c`
+(held-out pLDDT / structure-token entropy), and an **exogenous** confidently-wrong signal. Two legs,
+hardened against the two blockers two methods reviews found (estimand mismatch; tilted/circular
+baseline):
+1. **Geometry — held-out out-of-plane predictivity.** Freeze the truth plane and the confidence
+   direction on TRAIN; take the confidence direction's component ORTHOGONAL to the truth plane and
+   test on HELD-OUT TEST whether it still predicts confidence (`rho_perp`, bootstrap CI_lo > 0).
+   Held-out + partial so a direction overfit to sampling noise cannot pass, and the point lies inside
+   its own CI. Raw orthogonality is **not** evidence (random high-d subspaces are near-orthogonal);
+   principal angles are descriptive only.
+2. **Money — confidently-wrong ROC (the hook, but see the novelty note: lead with C2).** Three guards:
+   (a) **EXOGENEITY** — the confidently-wrong label MUST be exogenous (predicted≠deposited φ/ψ, or
+   held-out ΔG error), never a function of the recovered angle; the assembler refuses a label it can
+   reconstruct from `θ̂` (else the trust residual, which lives in the truth basis, predicts it
+   tautologically). (b) **FAIR BASELINE** — compare the trust residual against the *fairly-oriented,
+   full-range* confidence (not the slice-crippled raw `c`, which can score below chance inside its own
+   quantile), by the **paired correlated-ROC DeLong test** (`delong_test_paired`), cluster bootstrap.
+   (c) **ABSOLUTE THRESHOLD** — require AUROC(r)'s DeLong CI lower bound above a pre-registered bar,
+   so the claim is "good", not merely "better than a baseline". Also benchmark against a STRONG
+   baseline: a trained correctness/linear probe and model entropy, not only the confidence head.
+- The model's OWN score is `self_score_trivial` (localizer only, never reported); the confidence leg
+  is external/borrowed (review R3) — enforced in code.
+- **Gate:** `go_geometry AND go_money` (intersection-union: the two legs need no multiplicity
+  correction between them). The money gate is a single CI-exclusion at the real (two-sided) α — pin
+  `hi_conf_quantile`/`atypical_quantile` in the pre-registration. **NO-GO →** report the
+  confidence-matched separation without the ROC claim (Track-B / underpowered).
 
-This half needs **no steering** — it is publishable on its own if the causal gate (G2) fails.
+This half needs **no steering** — publishable on its own if the causal gate (G2) fails, but it is the
+most scoopable leg; the paper leads with C2.
 
 ---
 
@@ -123,10 +153,13 @@ validity-passing structures only).
 eg-wraparound --config configs/wraparound.yaml              # closed-loop steer; metrics.wrap_closure
 ```
 Steer the recovered coordinate through α ∈ [0, 2π]; measure the output dihedral.
-- **GO gate (G4):** the output **follows the coordinate and closes at 2π** above the matched-random
-  band (`wrap_closure` residual small), on validity-passing structures; a scalar-direction steer and
-  a matched-random steer are the baselines (Table 2). **Fig 2** = output dihedral vs steering angle
-  tracing the closed loop.
+- **GO gate (G4):** the output **follows the coordinate and traces a closed loop**. Test **PATH
+  closure, not the endpoint gap** — the endpoint-only `wrap_closure` is fooled by an out-and-back
+  (0→far→0) that is not a cycle. Require winding number ≈ 1 and a ring topology (`betti` on the
+  *actual swept trajectory*, not a separately planted circle), above a matched-random band, on
+  validity-passing structures; a scalar-direction steer and a matched-random steer are the baselines
+  (Table 2). **Fig 2** = output dihedral vs steering angle tracing the closed loop. This is the
+  load-bearing novelty — give it the main figure.
 - **NO-GO →** report the **decodable-but-not-cyclically-used** negative; **C1 stands alone** as
   identity + the C3 separation. (If closure is achieved only by off-manifold / collapse-filter-
   failing structures, that is also a NO-GO.)
@@ -151,7 +184,10 @@ cross-model read as **sign consistency**, min_clusters=120 power gate, and the e
 the type-I control. It supports, it does not carry. If even the within-architecture law is not clean
 → appendix atlas.
 
-**Multiplicity:** Holm on the pre-registered confirmatory family (identity GO, C3 ROC, the Δℓ cells);
+**Multiplicity:** enumerate the FULL confirmatory family and Holm it — C1 identity GO, the C3 money
+ROC, the C3 geometry leg, C2 closure, and the Δℓ cells. The C3 geometry leg is a bootstrap CI, not a
+p-value, so either convert it to a p-value or pre-register explicit α-spending for it; C3-internal
+(geometry AND money) is an intersection-union test and needs no correction *between its two legs*.
 BH-FDR q=0.05 on the exploratory atlas. Every reported number is `trained − random-init` and must beat
 the leakage probe (`docs/datasets.md` auto-reject traps).
 
@@ -173,7 +209,11 @@ Step 6 C3 double-dissociation ─ GO → full C3 causal hook ✓ (Fig 3)
 Step 7 Δℓ depth law (within-arch) → supporting figure; appendix if unclean.
 ```
 
-Headline paper if C1 ✓ + C3 ✓ (+ C2 ✓): *physical truth is recovered as an identifiable gauge-free
-coordinate, the model causally uses it (closes at 2π), and the trust axis read off it flags the
-model's confidently-wrong outputs better than its own confidence head.* Every branch above it is a
-real, honest paper too.
+Main-conference paper if **C2 ✓** (+ C1 ✓ + C3 ✓): *a protein foundation model stores physical truth
+as an identifiable gauge-free coordinate (C1), **causally uses it** — steering it traces a closed loop
+that returns at 2π (C2, the lead result and main figure) — and the trust axis read off it flags the
+model's confidently-wrong outputs better than its own confidence, by the correct correlated-ROC test,
+with an exogenous label and the two-heads-on-one-latent null ruling out "two views of one latent"
+(C3).* Without C2 (if G2 persistence dies) the C3-correlational-only branch is a **strong workshop**
+paper, not main-conference — it is a domain transfer of a known LLM result. Every branch is a real,
+honest paper; only the top one clears the top venues.

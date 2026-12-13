@@ -39,12 +39,14 @@ def _results():
 
 
 _NAMES = [
-    "c3_go_partial_coupling_is_GO",
+    "c3_go_real_second_axis_is_GO",
     "c3_nogo_two_heads_one_latent",
-    "c3_nogo_rho1_entangled_unpowered",
-    "c3_nogo_rho0_independent_not_significant",
-    "c2_go_closed_loop_below_random_band",
+    "c3_nogo_label_not_exogenous_refused",
+    "c3_nogo_type1_label_unrelated_not_significant",
+    "c3_nogo_wellcalibrated_no_confident_errors",
+    "c2_go_closed_loop_below_band_and_winds",
     "c2_nogo_open_loop_not_closed",
+    "c2_path_closure_catches_out_and_back",
     "c2_betti_ring_vs_blob",
 ]
 

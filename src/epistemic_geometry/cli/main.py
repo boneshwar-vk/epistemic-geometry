@@ -253,33 +253,33 @@ def cmd_probe_atlas(args) -> int:
 
 
 def _truthconf_c3_report(res) -> str:
-    """Markdown body for the C3 assembler leg: GO verdict + paired-DeLong + geometry numbers."""
+    """Markdown body for the C3 assembler leg: GO verdict + held-out geometry + de-tilted money."""
     rp = res.res_paired
     def _f(x):
         return "nan" if not (isinstance(x, (int, float)) and x == x) else f"{x:+.4f}"
     return (
         "## Truth-vs-confidence assembler (C3) -- GO verdict\n\n"
         f"**{res.go_reason}**\n\n"
-        "The load-bearing control is the two-heads-on-one-latent null (`ang_2h`): a large `ang_obs` "
-        "alone is NOT evidence, since random high-d subspaces are near-orthogonal "
-        f"(random-null mean={res.random_null['mean']:.3f} rad).\n\n"
-        "### Geometry (truth plane vs confidence direction)\n\n"
-        f"- observed principal angle `ang_obs` = {res.ang_obs:.4f} rad\n"
-        f"- two-heads-on-one-latent null `ang_2h` = {res.ang_2h:.4f} rad\n"
-        f"- angle gap (ang_obs - ang_2h) = {res.angle_gap:+.4f} rad; bootstrap "
-        f"CI=[{res.angle_gap_ci[0]:+.4f}, {res.angle_gap_ci[1]:+.4f}]\n"
-        f"- random-subspace null (context): mean={res.random_null['mean']:.3f}, "
-        f"p5={res.random_null['p5']:.3f}, p95={res.random_null['p95']:.3f} rad\n"
-        f"- **GO_geometry = {res.go_geometry}** (requires gap CI lower bound > 0)\n\n"
+        "### Geometry (held-out out-of-plane confidence structure)\n\n"
+        "The confidence direction's component ORTHOGONAL to the truth plane is frozen from TRAIN and "
+        "its predictivity is measured on HELD-OUT TEST, so a direction overfit to sampling noise "
+        "cannot reproduce. Raw orthogonality is NOT used as evidence (random high-d subspaces are "
+        "near-orthogonal); the descriptive principal angles are context only.\n\n"
+        f"- out-of-plane partial correlation `rho_perp` = {res.rho_perp:+.4f}; bootstrap "
+        f"CI=[{res.rho_perp_ci[0]:+.4f}, {res.rho_perp_ci[1]:+.4f}] (point lies inside its own CI)\n"
+        f"- descriptive angles: ang_obs = {res.ang_obs:.4f} rad, ang_2h = {res.ang_2h:.4f} rad\n"
+        f"- **GO_geometry = {res.go_geometry}** (requires rho_perp CI lower bound > 0)\n\n"
         "### Money (confidently-wrong ROC; paired DeLong, same cases)\n\n"
-        f"- AUROC trust residual (a) = {res.auroc_r:.4f} vs AUROC confidence (b) = {res.auroc_c:.4f}\n"
-        f"- delta (a - b) = {_f(rp['delta'])}, CI=[{_f(rp['ci_lo'])}, {_f(rp['ci_hi'])}], "
-        f"p_one_sided = {_f(rp['p_one_sided'])}\n"
+        f"- EXOGENEITY: label-vs-recovered-angle R^2 = {res.label_angle_r2:.3f} -> "
+        f"exogenous_ok = {res.exogenous_ok} (a truth-derived label is REFUSED as circular)\n"
+        f"- AUROC trust residual = {res.auroc_r:.4f} (DeLong CI lower bound = {_f(res.auroc_r_lo)}); "
+        f"FAIRLY-ORIENTED confidence baseline = {res.auroc_c_fair:.4f} (orient={res.orient:+.0f})\n"
+        f"- paired delta (r - fair c) = {_f(rp['delta'])}, CI=[{_f(rp['ci_lo'])}, {_f(rp['ci_hi'])}]\n"
         f"- confidently-wrong slice: n_cw = {res.n_cw} positives / {res.slice_n} slice "
         f"(m={rp['m']}, n={rp['n']})\n"
-        f"- confidence-matched separation (supporting) = {res.matched_auroc:.4f}\n"
-        f"- **GO_money = {res.go_money}** (delta>0 AND ci_lo>0 AND p_one_sided<alpha, powered; "
-        "fails closed on NaN / empty slice)\n\n"
+        f"- confidence-matched separation (synthetic diagnostic, NOT gated) = {res.matched_auroc:.4f}\n"
+        f"- **GO_money = {res.go_money}** (exogenous AND powered AND AUROC_r CI_lo>min_auroc AND "
+        "paired CI excludes 0; fails closed on non-exogenous / NaN / empty slice)\n\n"
         f"### Overall: **GO = {res.go}** (GO_geometry AND GO_money)\n"
     )
 
@@ -318,8 +318,10 @@ def cmd_truthconf(args) -> int:
             cluster_col=cfg.get("cluster_col", "cluster_id"),
             hi_conf_quantile=cfg.get("hi_conf_quantile", 0.75),
             atypical_quantile=cfg.get("atypical_quantile", 0.75),
-            n_random_null=cfg.get("n_random_null", 200), n_boot=cfg.get("n_boot", 500),
-            alpha=cfg.get("alpha", 0.05), seed=ctx.seeds[0], min_cw=cfg.get("min_cw", 10))
+            n_boot=cfg.get("n_boot", 500), alpha=cfg.get("alpha", 0.05), seed=ctx.seeds[0],
+            min_cw=cfg.get("min_cw", 10), min_auroc=cfg.get("min_auroc", 0.60),
+            max_label_angle_r2=cfg.get("max_label_angle_r2", 0.5),
+            n_harmonics=cfg.get("n_harmonics", 3))
         ctx.add_meta(c3_assembler=res.as_dict(), model=model, layer=int(cfg["layer"]))
         ctx.finish(_truthconf_c3_report(res), title="truthconf (C3 assembler)")
         print(f"[eg-truthconf] C3 assembler: GO={res.go} "
