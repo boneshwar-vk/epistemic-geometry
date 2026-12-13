@@ -134,14 +134,18 @@ def _seed_bootstrap(values: list[float], seed: int, B: int):
 
 
 def _two_sided_p(est: float, se: float) -> float:
-    if not np.isfinite(se) or se <= 0:
-        return 1.0 if (not np.isfinite(est) or est == 0) else 0.0
+    # A non-finite or zero SE means the (bootstrap) sampling distribution is degenerate -- we
+    # CANNOT resolve a p-value, so return NaN. Returning 0.0 here was a silent killer: a collapsed
+    # bootstrap SE (e.g. a single test cluster, or an argmax that never moves on resampling) would
+    # print as overwhelmingly significant. A NaN p is never counted significant downstream.
+    if not np.isfinite(se) or se <= 0 or not np.isfinite(est):
+        return float("nan")
     return float(min(1.0, 2.0 * _normal_sf(abs(est) / se)))
 
 
 def _one_sided_p(est: float, se: float) -> float:
-    if not np.isfinite(se) or se <= 0:
-        return 1.0 if (not np.isfinite(est) or est <= 0) else 0.0
+    if not np.isfinite(se) or se <= 0 or not np.isfinite(est):
+        return float("nan")
     return float(min(1.0, _normal_sf(est / se)))
 
 
@@ -342,7 +346,11 @@ def _aggregate_and_bh(atlas_df: pd.DataFrame, boot_seed: int, B: int) -> pd.Data
         atlas_df["p_decode"] = []
         atlas_df["q_bh"] = []
         return atlas_df
-    key = ["model", "target", "category", "split", "layer"]
+    # Key on target_key (provenance), NOT the bare target name: the SAME score name emitted by two
+    # producers (e.g. plddt@esm3 vs plddt@boltz2) must not be pooled into one BH cell or averaged
+    # into one heatmap cell -- that mis-sizes the BH family and reports a blended p for two
+    # distinct objects. target_key already disambiguates (sweep.py::_tkey).
+    key = ["model", "target_key", "target", "category", "split", "layer"]
     pvals = {}
     for k, g in atlas_df.groupby(key, dropna=False):
         gap = (g["score"].astype(float) - g["random_init_score"].astype(float)).to_numpy()
@@ -351,7 +359,8 @@ def _aggregate_and_bh(atlas_df: pd.DataFrame, boot_seed: int, B: int) -> pd.Data
             pvals[k] = 1.0
             continue
         est, _, _, se = _seed_bootstrap(list(gap), seed=boot_seed, B=B)
-        pvals[k] = _one_sided_p(est, se)
+        p = _one_sided_p(est, se)
+        pvals[k] = p if np.isfinite(p) else 1.0  # unresolved p -> conservative (never significant)
     ordered_keys = list(pvals.keys())
     q = correct([pvals[k] for k in ordered_keys], method="bh") if ordered_keys else []
     qmap = {k: float(q[i]) for i, k in enumerate(ordered_keys)}
@@ -480,20 +489,38 @@ def _derive_delta_ell(readers, targets, curves, cats, split, fit_seed, boot_seed
                     except Exception:
                         boot = None
                     if boot is None:
+                        # No joint (truth AND score) co-finite TEST support -> the Delta-ell CI is
+                        # undefined. Keep the per-seed point estimate for DISPLAY only and force the
+                        # cell underpowered so it can never enter the confirmatory family or print
+                        # as significant. (Silent killer: boot-None previously yielded p=0,
+                        # significant=True with a NaN CI.)
                         est = float(np.mean(per_seed)) if per_seed else float("nan")
                         lo = hi = se = float("nan")
-                        n_te = None
+                        n_te = 0
+                        boot_ok = False
                     else:
                         est, lo, hi, se, n_te = boot
-                    p = _two_sided_p(est, se)
-                    underpowered = bool(greyed_any or (n_min < underpowered_min)
-                                        or (not sign_stable))
+                        boot_ok = True
+                    # CI-excludes-zero is the significance primitive. The Wald p is kept for ordering
+                    # only and floored at 1/(B+1) so a collapsed bootstrap SE cannot manufacture a
+                    # p ~ 1e-200 / q = 0.
+                    ci_excludes_zero = bool(boot_ok and np.isfinite(lo) and np.isfinite(hi)
+                                            and (lo > 0.0 or hi < 0.0))
+                    p_raw = _two_sided_p(est, se)
+                    p = (float("nan") if not np.isfinite(p_raw)
+                         else float(max(p_raw, 1.0 / (float(B) + 1.0))))
+                    # 'underpowered' = legitimately untestable (greyed / no bootstrap / thin joint
+                    # N). sign-instability across seeds is NOT a power filter -- dropping
+                    # sign-flipping (null-like) cells before Holm would inflate the survivors (a
+                    # double-dip); sign_stable is reported as a flag only.
+                    underpowered = bool(greyed_any or (not boot_ok) or (n_te < underpowered_min))
                     rows.append({
                         "truth": tn, "score": sn, "truth_key": tk, "score_key": sk,
                         "model": model_name, "category": cat_name, "split": split,
                         "delta_ell": est, "ci_lo": lo, "ci_hi": hi, "se": se,
                         "sign": int(np.sign(est)) if np.isfinite(est) else 0,
                         "delta_ell_per_seed": per_seed, "p_value": p,
+                        "ci_excludes_zero": ci_excludes_zero,
                         "greyed": greyed_any, "sign_stable": sign_stable,
                         "n_test": n_te, "n_test_min": int(n_min),
                         "underpowered": underpowered,
@@ -504,12 +531,16 @@ def _derive_delta_ell(readers, targets, curves, cats, split, fit_seed, boot_seed
         df["q_holm"] = []
         df["significant"] = []
         return df
-    # Holm on the CONFIRMATORY family -- only cells we actually report (not greyed/underpowered)
-    reportable = ~df["underpowered"].to_numpy()
-    q = np.ones(len(df))
+    # Holm over the confirmatory family = powered cells with a RESOLVED p (not greyed/underpowered,
+    # not NaN-p). Significance ALSO requires the bootstrap CI to exclude zero, so a floored or
+    # degenerate p can never carry significance on its own.
+    reportable = (~df["underpowered"].to_numpy()) & np.isfinite(df["p_value"].to_numpy())
+    q = np.full(len(df), np.nan)
     if reportable.any():
         q_sub = correct(df.loc[reportable, "p_value"].to_numpy(), method="holm")
         q[np.nonzero(reportable)[0]] = q_sub
     df["q_holm"] = q
-    df["significant"] = (df["q_holm"] < 0.05) & reportable
+    df["significant"] = ((df["q_holm"] < 0.05)
+                         & reportable
+                         & df["ci_excludes_zero"].to_numpy())
     return df
