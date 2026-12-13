@@ -77,8 +77,10 @@ class SyntheticAdapter(ModelAdapter):
             raise ValueError("d_single must be >= 5 (4 truth dims + 1 score dim)")
         if not (0 <= truth_layer < n_layers) or not (0 <= score_layer < n_layers):
             raise ValueError("truth_layer and score_layer must be in [0, n_layers)")
-        if truth_layer == score_layer:
-            raise ValueError("truth_layer and score_layer must differ (independent peaks)")
+        # truth_layer == score_layer is ALLOWED: the truth and score directions are orthonormal,
+        # so the two signals do not interfere even when planted to peak at the same layer. This is
+        # exactly the EQUAL-DEPTH null the depth-sign calibration needs (delta_ell should be ~0 and
+        # NOT significant when truth and the confidence signal commit at the same depth).
         if d_pair is not None and d_pair < 2:
             raise ValueError("d_pair must be None or >= 2")
         if not (0.0 <= score_truth_coupling <= 1.0):

@@ -128,6 +128,35 @@ def _build_cache(root, mcfg, manifest):
     return ad, rd
 
 
+def _build_null_cache(root, manifest, name="synth_null_equaldepth",
+                      n_layers=6, depth=3, seed=7, n_tokens=320):
+    """EQUAL-DEPTH null (review A#7/A#8): plant the truth AND the confidence signal to commit at
+    the SAME layer. With no depth separation the pipeline MUST NOT report a significant delta_ell
+    -- this is the type-I (false-positive) calibration the depth-sign claim was missing. It is the
+    control that distinguishes 'truth commits shallower than confidence' from an estimator that
+    reads any pair of curves as separated.
+    """
+    ad = SyntheticAdapter(n_layers=n_layers, d_single=_D_SINGLE,
+                          truth_layer=depth, score_layer=depth,  # SAME layer -> no depth gap
+                          seed=seed, noise=0.4, name=name)
+    out = ad.run({"n_tokens": n_tokens})
+    a, b = out.truth["theta1"], out.truth["theta2"]
+    c = np.asarray(out.scores["synth_score"])
+    out.scores = {"plddt": c}
+    single, pair, meta = rows_from_run(out, ground_truth={"helix_phase": a, "phi": a, "psi": b})
+    for i, r in enumerate(meta):
+        cl = f"cl{i % _N_CLUSTERS}"
+        r["cluster_id"] = cl
+        r["split_tag"] = manifest.assignments[cl]
+        r["score__scorer__conf"] = float(c[i])
+    w = CacheWriter(root, ad.name, d_single=ad.d_single, d_pair=None, layers=ad.layers())
+    w.add_chain("A", None, single, pair, meta)
+    w.finalize(manifest.content_sha256, "extsmoke")
+    rd = CacheReader(root, ad.name)
+    rd.verify_integrity()
+    return ad, rd
+
+
 # --------------------------------------------------------------------------- #
 # the full run
 # --------------------------------------------------------------------------- #
@@ -196,11 +225,22 @@ def run(root: str | None = None) -> dict:
     # (7) phase-0 / mpu-0 reproduction
     repro = _reproduce_phase0_mpu0()
 
+    # (8) depth-sign NULL (review A#7/A#8): truth and confidence planted at the SAME layer ->
+    # no depth separation -> delta_ell must be ~0 and NOT significant (type-I calibration).
+    ad_null, rd_null = _build_null_cache(root, manifest)
+    res_null = run_sweep(
+        {ad_null.name: rd_null},
+        [TargetSpec("helix_phase", "real", "residue", "circle"),
+         TargetSpec("conf", "model_score", "residue", "monotone", producing_model="scorer")],
+        categories=[None], split="synthsplit", seeds=_SEEDS, nulls=_NULLS,
+        bootstrap=_BOOT, underpowered_min=_UNDERPOWERED_MIN)
+
     out = {
         "root": root, "_tmp": tmp, "manifest": manifest, "readers": readers,
         "adapters": adapters, "align": align, "sweep": res, "matched_bits": mb,
         "nuisance_size_scores": nb_scores, "forest": forest, "heatmap": heatmap,
-        "repro": repro, "split_hash": manifest.content_sha256,
+        "repro": repro, "sweep_null_equaldepth": res_null,
+        "split_hash": manifest.content_sha256,
     }
     return out
 
@@ -319,6 +359,23 @@ def checks(res: dict) -> list:
     out.append(("phase0_mpu0_reproduce", bool(p0_ok and mpu_ok),
                 f"phase0 recov={p0f['angle_recovery_corr_up_to_isometry']} "
                 f"(tie={p0f['curved_minus_flat']}), mpu0_ok={mpu_ok}"))
+
+    # (8) depth-sign NULL: equal-depth truth/score must NOT be called significant (type-I control).
+    # With no depth separation the bootstrap CI must INCLUDE zero -- this is the calibration that
+    # proves a significant Delta-ell<0 elsewhere is a real depth gap, not an estimator artifact.
+    dn = res["sweep_null_equaldepth"].delta_ell
+    nrow = dn[(dn["truth"] == "helix_phase") & (dn["score"] == "conf")] if not dn.empty else dn
+    if len(nrow) == 0:
+        null_ok, null_detail = False, "equal-depth null produced no helix_phase-vs-conf Delta-ell row"
+    else:
+        r0 = nrow.iloc[0]
+        sig = bool(r0["significant"])
+        ci_excl = bool(r0.get("ci_excludes_zero", True))
+        null_ok = (not sig) and (not ci_excl)   # CI includes zero -> not significant
+        null_detail = (f"equal-depth delta_ell={float(r0['delta_ell']):+.3f} "
+                       f"CI=[{float(r0['ci_lo']):+.3f},{float(r0['ci_hi']):+.3f}] "
+                       f"significant={sig} (must be False)")
+    out.append(("depth_sign_null_equal_depth_not_significant", bool(null_ok), null_detail))
 
     return out
 

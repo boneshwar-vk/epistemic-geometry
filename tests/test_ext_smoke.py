@@ -46,6 +46,7 @@ _NAMES = [
     "underpowered_strata_flagged",
     "forest_plot_renders",
     "phase0_mpu0_reproduce",
+    "depth_sign_null_equal_depth_not_significant",
 ]
 
 

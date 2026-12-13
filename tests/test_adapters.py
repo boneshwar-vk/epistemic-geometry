@@ -169,11 +169,17 @@ def test_synthetic_pair_optional():
 
 def test_synthetic_rejects_bad_config():
     with pytest.raises(ValueError):
-        SyntheticAdapter(n_layers=6, d_single=48, truth_layer=2, score_layer=2)  # equal peaks
-    with pytest.raises(ValueError):
         SyntheticAdapter(n_layers=6, d_single=4, truth_layer=2, score_layer=1)  # d_single too small
     with pytest.raises(ValueError):
         SyntheticAdapter(n_layers=6, d_single=48, truth_layer=9, score_layer=1)  # layer out of range
+
+
+def test_synthetic_allows_equal_layers_for_equal_depth_null():
+    # Equal truth/score layers are ALLOWED (orthonormal directions -> no interference). This is the
+    # EQUAL-DEPTH null the depth-sign calibration needs (delta_ell ~ 0, not significant).
+    ad = SyntheticAdapter(n_layers=6, d_single=16, truth_layer=3, score_layer=3)
+    out = ad.run(64)
+    assert out.single[0].shape == (64, 16)
 
 
 def test_rep_spec():
