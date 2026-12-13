@@ -177,11 +177,13 @@ def heatmap(atlas_table, *, value: str = "score",
     across seeds per (row, layer). A greyed cell renders as '.' in the ASCII fallback.
     """
     rows = _rows(atlas_table)
-    # group: (model,target,category) -> {frac_depth: [scores], greyed}
+    # group: (model, target_key, category) -> {frac_depth: [scores], greyed}. Key on target_key
+    # (provenance), so the same score name from two producers (plddt@esm3 vs plddt@boltz2) is not
+    # averaged into one row -- matches the provenance-keyed BH family (sweep._aggregate_and_bh).
     grid: dict = {}
     fracs: set = set()
     for r in rows:
-        krow = (r.get("model"), r.get("target"), r.get("category", "all"))
+        krow = (r.get("model"), r.get("target_key") or r.get("target"), r.get("category", "all"))
         fd = r.get("frac_depth", 0.0)
         try:
             fd = round(float(fd), 3)

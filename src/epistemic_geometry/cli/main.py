@@ -203,12 +203,20 @@ def cmd_sweep(args) -> int:
 
 
 def _sweep_report(res, forest, hm) -> str:
-    lines = ["## Delta-ell (truth vs model confidence)\n"]
+    lines = [
+        "## Delta-ell (truth vs model confidence)\n",
+        "> **Scope (within-architecture).** Each Delta-ell is depth*(truth) - depth*(score) with "
+        "BOTH legs decoded from the SAME model's layers, where depth* is the commitment/saturation-"
+        "onset depth. Fractional depth is commensurable only WITHIN one stack, so rows are reported "
+        "PER MODEL and cross-model agreement is read as SIGN CONSISTENCY, never a subtraction across "
+        "architectures. The `score` leg is an EXTERNAL/borrowed confidence signal (a model's OWN "
+        "score is a localizer only -- `self_score_trivial` -- and never a reported Delta-ell).\n",
+    ]
     if res.delta_ell.empty:
         lines.append("_no Delta-ell cells produced_\n")
     else:
         cols = ["truth", "score", "model", "category", "delta_ell", "ci_lo", "ci_hi",
-                "sign", "q_holm", "significant", "underpowered"]
+                "ci_excludes_zero", "sign", "q_holm", "significant", "n_clusters", "underpowered"]
         cols = [c for c in cols if c in res.delta_ell.columns]
         lines.append(res.delta_ell[cols].to_string(index=False))
         lines.append("")
