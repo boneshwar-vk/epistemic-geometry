@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from epistemic_geometry.metrics import recover_circular_angle
+from epistemic_geometry.metrics import (circular_corr_up_to_isometry_split,
+                                        recover_circular_angle, toroidal_corr_split)
 from epistemic_geometry.util import as_math, rng_for
 
 __all__ = [
@@ -25,6 +26,10 @@ __all__ = [
     "matched_bits",
     "isa_torus_factor",
     "Q_BITS",
+    # --- M5: identity-up-to-isometry frontier (additive; matched_bits is untouched) ---
+    "recover_coordinate_from_codes",
+    "identity_frontier",
+    "frontier_dominance",
 ]
 
 # Bits spent quantizing one real coefficient / one angle in the description length.
@@ -469,6 +474,187 @@ def matched_bits(models: list, X_tr: np.ndarray, X_te: np.ndarray, target) -> di
             "level": level,
         })
     return {"rows": rows, "isometry": isometry, "level": level}
+
+
+# --------------------------------------------------------------------------- #
+# M5: identity-up-to-isometry FRONTIER (not reconstruction/FVU)
+#
+# WHY this exists (reviewer C, R6 / plan_1 §2 M5 and §3.1-A): `matched_bits` above compares
+# dictionaries on RECONSTRUCTION (mse/r2) at ONE matched-bits point from ONE SAE fit. The C1
+# claim is IDENTITY-up-to-isometry: did the code recover *the* physical angle up to the O(2)
+# (circle) / product-O(2) (torus) gauge? A single under-resourced/under-trained SAE "fragments
+# an angle into arcs" partly BECAUSE it is under-trained, so a one-point MSE comparison invites
+# "you measured reconstruction, not identity." The honest control is a rate-distortion FRONTIER:
+# sweep the SAE over (width, k) AND >=5 seeds, give it its best shot, and read the IDENTITY score
+# (`metrics.circular_corr_up_to_isometry_split` / `metrics.toroidal_corr_split`) as a function of
+# the code bits already defined by `n_bits`. The geometry-matched block should reach high identity
+# at LOW bits and Pareto-dominate the SAE frontier -- the comparison is now fair (the SAE is given
+# its best shot) and the axis is identity, never FVU.
+# --------------------------------------------------------------------------- #
+def recover_coordinate_from_codes(codes_tr: np.ndarray, codes_te: np.ndarray,
+                                  n_angles: int = 1, seed: int = 0) -> tuple:
+    """Fair, UNIFORM recovery of a circular (`n_angles=1`) or toroidal (`n_angles=2`) coordinate
+    from ANY dictionary's code matrix, fit TRAIN-only and applied to TEST.
+
+    This is the identity-axis analogue of what `CircularBlock`/`TorusBlock` do internally, applied
+    to WHATEVER code a family emits so every family is read the same way (no family gets a privileged
+    read-out). We recover the angle from the CODE itself (the scalar features), NOT from the decoded
+    reconstruction: reading it from `decode(...)` would smuggle reconstruction quality back in and
+    re-measure FVU through the back door -- the C1 question is whether the *code* carries the angle.
+
+    - circle: project the (train-centred) codes onto their top-2 PCA plane (components fit on TRAIN),
+      read `atan2(y1, y0)`. For a `CircularBlock` whose code already IS `[cos, sin]` this is the
+      identity up to a harmless 2-D rotation, which the O(2) gauge in the identity metric absorbs.
+    - torus: project onto the top-4 PCA subspace (fit on TRAIN), then the unsupervised
+      `isa_torus_factor` transform (also fit on TRAIN) splits it into two circle planes -> two angles.
+
+    Returns `(hat_tr, hat_te)`: for a circle each is `(N,)` radians; for a torus each is `(N, 2)`.
+    Feed these straight into `circular_corr_up_to_isometry_split` / `toroidal_corr_split` (which
+    themselves fit the gauge on TRAIN and score on TEST), so the whole pipeline is leakage-safe.
+    """
+    Ctr = as_math(codes_tr)
+    Cte = as_math(codes_te)
+    dim = 2 * int(n_angles)
+    if Ctr.shape[1] < dim:
+        raise ValueError(f"recover_coordinate_from_codes: need >= {dim} code columns, got {Ctr.shape[1]}")
+    mu = Ctr.mean(axis=0)
+    Ctr0 = Ctr - mu
+    Cte0 = Cte - mu
+    _, _, Vt = np.linalg.svd(Ctr0, full_matrices=False)      # PCA basis from TRAIN codes only
+    comps = Vt[:dim].T                                        # (width, dim)
+    Ytr = Ctr0 @ comps
+    Yte = Cte0 @ comps
+    if n_angles == 1:
+        htr = np.arctan2(Ytr[:, 1], Ytr[:, 0])
+        hte = np.arctan2(Yte[:, 1], Yte[:, 0])
+        return htr, hte
+    transform = _isa_fit(Ytr, int(seed))                     # torus factorization fit on TRAIN
+    t1_tr, t2_tr = _isa_apply(transform, Ytr)
+    t1_te, t2_te = _isa_apply(transform, Yte)
+    return np.stack([t1_tr, t2_tr], axis=1), np.stack([t1_te, t2_te], axis=1)
+
+
+def identity_frontier(X_tr: np.ndarray, X_te: np.ndarray, truth_tr: np.ndarray,
+                      truth_te: np.ndarray, families: list, seeds, kind: str = "circle") -> dict:
+    """Rate-distortion-style IDENTITY frontier: identity-up-to-isometry vs code bits, per family.
+
+    For each dictionary family, each grid point, and each of `seeds` (>=5 recommended), fit the
+    model on TRAIN, recover the coordinate from its codes (`recover_coordinate_from_codes`, TRAIN-
+    only), score IDENTITY on the held-out split (`circular_corr_up_to_isometry_split` for a circle,
+    `toroidal_corr_split` for a torus -- NEVER mse/r2), and record the per-sample description length
+    `n_bits`. Report, per point, the mean and a CONSERVATIVE mean-minus-2SD identity margin across
+    seeds (the deliverable is a frontier, not one point).
+
+    `families`: list of dicts `{"name": str, "points": [...], "make": fn(point, seed) -> model,
+      "recover"?: fn(model, X_tr, X_te, seed) -> (hat_tr, hat_te)}`.
+      `point` is an opaque per-family grid key (e.g. `(width, k)` for a `TopKSAE`, `n_groups` for a
+      block); `make` constructs a fresh, unfitted model for that point and seed. The optional
+      `recover` lets a family read out its coordinate its OWN (native) way -- e.g. `CircularBlock`/
+      `TorusBlock` emit angles directly via `.angles(...)`, which is their intended decoder and is
+      their best shot; when absent the generic `recover_coordinate_from_codes` (code-space PCA, the
+      SAE's best shot since it has no native angle) is used. Giving each family its best read-out is
+      the fair comparison the frontier is for -- not a privilege, the block IS designed to emit an
+      angle and the SAE is not.
+    `kind`: "circle" (1 angle) or "torus" (2 angles); picks the identity metric and read-out dim.
+    `truth_tr`, `truth_te`: planted ground-truth angle(s) -- `(N,)` for a circle, `(N, 2)` for a torus.
+
+    Returns `{"kind", "seeds", "families": [{"name", "points": [row, ...]}]}` with each row
+    `{"point", "bits_mean", "bits_sd", "identity_mean", "identity_sd", "identity_lo" (=mean-2SD),
+      "n_seeds", "identity_seeds", "bits_seeds"}`, points sorted by `bits_mean` (ascending) so the
+    list reads left-to-right as a frontier.
+    """
+    X_tr = as_math(X_tr)
+    X_te = as_math(X_te)
+    seeds = list(seeds)
+    n_angles = 1 if kind == "circle" else 2
+    truth_tr_m = as_math(truth_tr)
+    truth_te_m = as_math(truth_te)
+    out_families = []
+    for fam in families:
+        recover = fam.get("recover")
+        rows = []
+        for point in fam["points"]:
+            ids, bits = [], []
+            for sd in seeds:
+                model = fam["make"](point, sd)
+                model.fit(X_tr)
+                if recover is not None:
+                    hat_tr, hat_te = recover(model, X_tr, X_te, sd)
+                else:
+                    codes_tr = model.encode(X_tr)
+                    codes_te = model.encode(X_te)
+                    hat_tr, hat_te = recover_coordinate_from_codes(codes_tr, codes_te, n_angles, sd)
+                if kind == "circle":
+                    score = circular_corr_up_to_isometry_split(truth_tr_m, hat_tr,
+                                                               truth_te_m, hat_te)
+                else:
+                    score = toroidal_corr_split(truth_tr_m, hat_tr, truth_te_m, hat_te)
+                ids.append(float(score))
+                bits.append(float(model.n_bits(X_te)))
+            ids_a = np.array(ids, dtype=float)
+            bits_a = np.array(bits, dtype=float)
+            id_mean = float(ids_a.mean())
+            id_sd = float(ids_a.std(ddof=1)) if ids_a.size > 1 else 0.0
+            rows.append({
+                "point": point,
+                "bits_mean": float(bits_a.mean()),
+                "bits_sd": float(bits_a.std(ddof=1)) if bits_a.size > 1 else 0.0,
+                "identity_mean": id_mean,
+                "identity_sd": id_sd,
+                "identity_lo": id_mean - 2.0 * id_sd,        # conservative mean-2SD margin
+                "n_seeds": int(ids_a.size),
+                "identity_seeds": ids.copy(),
+                "bits_seeds": bits.copy(),
+            })
+        rows.sort(key=lambda r: r["bits_mean"])
+        out_families.append({"name": fam["name"], "points": rows})
+    return {"kind": kind, "seeds": seeds, "families": out_families}
+
+
+def _family(frontier: dict, name: str) -> dict:
+    for fam in frontier["families"]:
+        if fam["name"] == name:
+            return fam
+    raise KeyError(f"family {name!r} not in frontier")
+
+
+def frontier_dominance(frontier: dict, block_name: str, sae_name: str) -> dict:
+    """Does the geometry-matched block Pareto-DOMINATE the SAE on the identity-vs-bits frontier?
+
+    This encodes the honest C1 invariant. The block is summarized at its CHEAPEST point (lowest
+    `bits_mean`), scored CONSERVATIVELY by `identity_lo` (= mean-2SD). The SAE is given its BEST
+    shot: its most OPTIMISTIC identity (`identity_mean`) over the WHOLE (width, k) x seed grid.
+    The block dominates iff NO SAE grid point reaches the block's conservative identity with bits
+    no greater than the block's -- i.e. the SAE can only match the geometry-matched code's identity
+    by spending STRICTLY MORE description-length bits (it is off to the lower-left of the frontier).
+
+    Returns a summary dict:
+      block_bits, block_identity_mean, block_identity_lo,
+      sae_best_identity_mean (over the whole grid, with its bits),
+      sae_matched_best_mean (best identity_mean among SAE points with bits <= block_bits; None if
+        no SAE point is that cheap -- the usual case, the block being far cheaper),
+      violating_points (SAE rows that reach identity_mean >= block_identity_lo at bits <= block_bits),
+      dominates (bool: violating_points is empty).
+    """
+    block = min(_family(frontier, block_name)["points"], key=lambda r: r["bits_mean"])
+    sae_points = _family(frontier, sae_name)["points"]
+    block_bits = block["bits_mean"]
+    block_lo = block["identity_lo"]
+    best = max(sae_points, key=lambda r: r["identity_mean"])
+    matched = [r for r in sae_points if r["bits_mean"] <= block_bits + 1e-9]
+    matched_best = max((r["identity_mean"] for r in matched), default=None)
+    violating = [r for r in sae_points
+                 if r["identity_mean"] >= block_lo - 1e-9 and r["bits_mean"] <= block_bits + 1e-9]
+    return {
+        "block_bits": block_bits,
+        "block_identity_mean": block["identity_mean"],
+        "block_identity_lo": block_lo,
+        "sae_best_identity_mean": best["identity_mean"],
+        "sae_best_identity_bits": best["bits_mean"],
+        "sae_matched_best_mean": matched_best,
+        "violating_points": violating,
+        "dominates": len(violating) == 0,
+    }
 
 
 # --------------------------------------------------------------------------- #
