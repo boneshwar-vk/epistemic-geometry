@@ -24,3 +24,9 @@ covariates: [length, n_eff]
 facets: [category_size]
 nulls: 8
 bootstrap: 150
+# Pre-registered POWER thresholds (M3). A Delta-ell cell with fewer non-redundant held-out
+# clusters than min_clusters is greyed out, not reported -- residues within a chain are correlated,
+# so the independent unit is the cluster. 120 sits in the pre-registered ~100-150 band; the
+# synthetic demo caches have far fewer clusters, so on demo data most cells will (correctly) grey.
+underpowered_min: 100
+min_clusters: 120

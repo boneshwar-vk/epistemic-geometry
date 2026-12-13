@@ -226,8 +226,8 @@ def _category_specs(categories):
 # --------------------------------------------------------------------------- #
 def run_sweep(readers: dict, targets: list, *, categories=None, split: str = "default",
               seeds=DEFAULT_SEEDS, layers=None, nulls: int = 20, bootstrap: int = 200,
-              underpowered_min: int = UNDERPOWERED_MIN, boot_seed: int = 12345,
-              out_dir: str | None = None) -> SweepResult:
+              underpowered_min: int = UNDERPOWERED_MIN, min_clusters: int = 0,
+              boot_seed: int = 12345, out_dir: str | None = None) -> SweepResult:
     """Run the full localization + Delta-ell sweep.
 
     Parameters
@@ -242,6 +242,10 @@ def run_sweep(readers: dict, targets: list, *, categories=None, split: str = "de
     nulls : int                           label-permutation nulls per layer (random-init control).
     bootstrap : int                       cluster-bootstrap replicates for CIs.
     underpowered_min : int                flag a stratum with fewer held-out residues than this.
+    min_clusters : int                    flag a Delta-ell cell with fewer non-redundant held-out
+                                          CLUSTERS than this (the honest power unit; residues in a
+                                          chain are correlated). 0 disables it (synthetic smoke);
+                                          the pre-registered real-data threshold is ~100-150.
 
     Returns a :class:`SweepResult` (atlas long-form + Delta-ell table + skipped-cell log).
     """
@@ -329,7 +333,7 @@ def run_sweep(readers: dict, targets: list, *, categories=None, split: str = "de
     #    CLUSTER bootstrap (refit once, re-score on resampled clusters), Holm-correct -- #
     delta_df = _derive_delta_ell(readers, targets, curves, cats, split, seeds[0],
                                  boot_seed, bootstrap, underpowered_min,
-                                 layers, nulls)
+                                 layers, nulls, min_clusters=min_clusters)
 
     result = SweepResult(atlas=atlas_df, delta_ell=delta_df, skipped=skipped_df)
     if out_dir is not None:
@@ -433,13 +437,14 @@ def _paired_delta_ell_bootstrap(view, truth, score, layers, L, seed, boot_seed, 
         return _delta_ell(tcurve, scurve, L)
 
     n_te = int(te_ok.sum())
+    n_clusters = int(np.unique(clusters).size)   # unique non-redundant TEST clusters for this cell
     point = _dl(np.arange(n_te))
     ci = cluster_bootstrap(_dl, clusters, seed=boot_seed, B=int(B))
-    return point, ci.lo, ci.hi, ci.se, n_te
+    return point, ci.lo, ci.hi, ci.se, n_te, n_clusters
 
 
 def _derive_delta_ell(readers, targets, curves, cats, split, fit_seed, boot_seed, B,
-                      underpowered_min, layers_cfg, nulls) -> pd.DataFrame:
+                      underpowered_min, layers_cfg, nulls, min_clusters=0) -> pd.DataFrame:
     """Build the Delta-ell table. For each (truth real target, NON-SELF model_score target) on the
     same model x category x split: the POINT estimate and a residue-CLUSTER-bootstrap CI/p from
     fixed fitted probes re-scored on resampled clusters (``_paired_delta_ell_bootstrap``), the
@@ -497,9 +502,10 @@ def _derive_delta_ell(readers, targets, curves, cats, split, fit_seed, boot_seed
                         est = float(np.mean(per_seed)) if per_seed else float("nan")
                         lo = hi = se = float("nan")
                         n_te = 0
+                        n_clusters = 0
                         boot_ok = False
                     else:
-                        est, lo, hi, se, n_te = boot
+                        est, lo, hi, se, n_te, n_clusters = boot
                         boot_ok = True
                     # CI-excludes-zero is the significance primitive. The Wald p is kept for ordering
                     # only and floored at 1/(B+1) so a collapsed bootstrap SE cannot manufacture a
@@ -510,10 +516,14 @@ def _derive_delta_ell(readers, targets, curves, cats, split, fit_seed, boot_seed
                     p = (float("nan") if not np.isfinite(p_raw)
                          else float(max(p_raw, 1.0 / (float(B) + 1.0))))
                     # 'underpowered' = legitimately untestable (greyed / no bootstrap / thin joint
-                    # N). sign-instability across seeds is NOT a power filter -- dropping
-                    # sign-flipping (null-like) cells before Holm would inflate the survivors (a
-                    # double-dip); sign_stable is reported as a flag only.
-                    underpowered = bool(greyed_any or (not boot_ok) or (n_te < underpowered_min))
+                    # N / too few non-redundant CLUSTERS). The cluster gate (M3) is the honest
+                    # power unit -- residues within a chain are correlated, so N residues from k
+                    # clusters has only k independent units; the pre-registered real-data threshold
+                    # is ~100-150 clusters (set per config), 0 disables it (synthetic smoke). sign-
+                    # instability across seeds is NOT a power filter (dropping sign-flipping cells
+                    # before Holm inflates survivors); sign_stable is a reported flag only.
+                    underpowered = bool(greyed_any or (not boot_ok) or (n_te < underpowered_min)
+                                        or (min_clusters > 0 and n_clusters < min_clusters))
                     rows.append({
                         "truth": tn, "score": sn, "truth_key": tk, "score_key": sk,
                         "model": model_name, "category": cat_name, "split": split,
@@ -522,7 +532,7 @@ def _derive_delta_ell(readers, targets, curves, cats, split, fit_seed, boot_seed
                         "delta_ell_per_seed": per_seed, "p_value": p,
                         "ci_excludes_zero": ci_excludes_zero,
                         "greyed": greyed_any, "sign_stable": sign_stable,
-                        "n_test": n_te, "n_test_min": int(n_min),
+                        "n_test": n_te, "n_test_min": int(n_min), "n_clusters": int(n_clusters),
                         "underpowered": underpowered,
                     })
 

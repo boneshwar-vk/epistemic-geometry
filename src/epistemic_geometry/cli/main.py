@@ -186,6 +186,8 @@ def cmd_sweep(args) -> int:
     res = run_sweep(readers, targets, categories=_categories_from_config(cfg),
                     split=cfg.get("split", "synthsplit"), seeds=ctx.seeds,
                     nulls=cfg.get("nulls", 20), bootstrap=cfg.get("bootstrap", 200),
+                    underpowered_min=cfg.get("underpowered_min", 40),
+                    min_clusters=cfg.get("min_clusters", 0),
                     out_dir=ctx.run_dir)
     forest = viz.forest_plot(res.delta_ell)
     hm = viz.heatmap(res.atlas)
@@ -230,6 +232,8 @@ def cmd_probe_atlas(args) -> int:
     res = run_sweep(readers, targets, categories=_categories_from_config(cfg),
                     split=cfg.get("split", "synthsplit"), seeds=ctx.seeds,
                     nulls=cfg.get("nulls", 20), bootstrap=cfg.get("bootstrap", 200),
+                    underpowered_min=cfg.get("underpowered_min", 40),
+                    min_clusters=cfg.get("min_clusters", 0),
                     out_dir=ctx.run_dir)
     from epistemic_geometry import viz
     hm = viz.heatmap(res.atlas)
@@ -254,6 +258,8 @@ def cmd_truthconf(args) -> int:
     res = run_sweep(readers, targets, categories=_categories_from_config(cfg),
                     split=cfg.get("split", "synthsplit"), seeds=ctx.seeds,
                     nulls=cfg.get("nulls", 20), bootstrap=cfg.get("bootstrap", 200),
+                    underpowered_min=cfg.get("underpowered_min", 40),
+                    min_clusters=cfg.get("min_clusters", 0),
                     out_dir=ctx.run_dir)
     forest = viz.forest_plot(res.delta_ell, title="Truth vs confidence (Delta-ell)")
     forest.save(ctx.path("forest"))
