@@ -182,6 +182,7 @@ def cmd_sweep(args) -> int:
     ctx = RunContext.open(cfg.get("phase", "phaseX"), cfg.get("quantity", "sweep"),
                           cfg.get("split", "synthsplit"), cfg, results_root=args.results_root,
                           split_path=cfg.get("split_path"))
+    ctx.bind_caches(readers)  # M1: hard-stop unless every cache was built under the frozen split
     res = run_sweep(readers, targets, categories=_categories_from_config(cfg),
                     split=cfg.get("split", "synthsplit"), seeds=ctx.seeds,
                     nulls=cfg.get("nulls", 20), bootstrap=cfg.get("bootstrap", 200),
@@ -225,6 +226,7 @@ def cmd_probe_atlas(args) -> int:
     ctx = RunContext.open(cfg.get("phase", "phase1"), cfg.get("quantity", "atlas"),
                           cfg.get("split", "synthsplit"), cfg, results_root=args.results_root,
                           split_path=cfg.get("split_path"))
+    ctx.bind_caches(readers)  # M1: hard-stop unless every cache was built under the frozen split
     res = run_sweep(readers, targets, categories=_categories_from_config(cfg),
                     split=cfg.get("split", "synthsplit"), seeds=ctx.seeds,
                     nulls=cfg.get("nulls", 20), bootstrap=cfg.get("bootstrap", 200),
@@ -248,6 +250,7 @@ def cmd_truthconf(args) -> int:
     ctx = RunContext.open(cfg.get("phase", "phase2"), cfg.get("quantity", "truthconf"),
                           cfg.get("split", "synthsplit"), cfg, results_root=args.results_root,
                           split_path=cfg.get("split_path"))
+    ctx.bind_caches(readers)  # M1: hard-stop unless every cache was built under the frozen split
     res = run_sweep(readers, targets, categories=_categories_from_config(cfg),
                     split=cfg.get("split", "synthsplit"), seeds=ctx.seeds,
                     nulls=cfg.get("nulls", 20), bootstrap=cfg.get("bootstrap", 200),
@@ -270,6 +273,7 @@ def cmd_dict(args) -> int:
                           cfg.get("split", "synthsplit"), cfg, results_root=args.results_root,
                           split_path=cfg.get("split_path"))
     rd = CacheReader(cfg["cache_root"], cfg["model"])
+    ctx.bind_caches({cfg["model"]: rd})  # M1: hard-stop unless the cache was built under the split
     layer = cfg.get("layer", rd.layers()[len(rd.layers()) // 2])
     Xtr, _ = rd.read_single(layer, split_tag="train")
     Xte, _ = rd.read_single(layer, split_tag="test")

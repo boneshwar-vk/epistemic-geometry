@@ -54,6 +54,7 @@ _PAIR_INDEX_ATTR = "interface_pairs"  # TODO(weights): confirm interface (row_i,
 _TOKEN_CHAIN_ATTR = "token_chain_ids"  # TODO(weights): confirm per-token chain id attr
 _TOKEN_RESI_ATTR = "token_resids"  # TODO(weights): confirm per-token residue id attr
 _TOKEN_LIGAND_ATTR = "token_is_ligand"  # TODO(weights): confirm per-token ligand flag attr
+_TOKEN_AA_ATTR = "token_restypes"  # TODO(weights): confirm per-token amino-acid identity attr (M6)
 # ============================================================================ #
 
 
@@ -158,6 +159,11 @@ class Boltz2Adapter(ModelAdapter):
         resids = list(getattr(out, _TOKEN_RESI_ATTR))
         is_ligand = list(getattr(out, _TOKEN_LIGAND_ATTR))
         n = len(chain_ids)
+        # Carry the per-token amino-acid identity when the model exposes it, so a residue join can
+        # be sequence-checked (M6). Unknown -> "" (never asserted against). The attr name is the
+        # TODO(weights)-marked _TOKEN_AA_ATTR; absent, we fall back to unknown rather than invent one.
+        aa_src = getattr(out, _TOKEN_AA_ATTR, None)
+        aa = [str(x) for x in aa_src] if aa_src is not None else None
         return TokenMap(
             chain_id=chain_ids,
             auth_resi=resids,
@@ -165,6 +171,7 @@ class Boltz2Adapter(ModelAdapter):
             is_ligand=is_ligand,
             is_modified=[False] * n,
             token_index=list(range(n)),
+            aa=aa,
         )
 
     # ------------------------------------------------------------------ #

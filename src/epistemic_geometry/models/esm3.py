@@ -119,7 +119,18 @@ class ESM3Adapter(ModelAdapter):
         logits = getattr(out, _STRUCTURE_LOGITS_FIELD)[lo:hi]
         struct_entropy = self._predictive_entropy(torch, logits)
 
-        tokens = TokenMap.trivial(captured[0].shape[0])
+        # ESM3 is probed SEQUENCE-ONLY: the author/label structure numbering is not known at this
+        # weight-free boundary, so residue numbering stays trivial (1..n). But the amino-acid
+        # IDENTITY *is* known -- it is exactly the input sequence -- so we carry it on the token map
+        # so a downstream residue join can be sequence-checked (M6). We only attach the sequence when
+        # its length matches the residue-row count after special-token stripping; if the (unverified)
+        # _SPECIAL_TOKEN_OFFSET / _HAS_TRAILING_EOS constants are wrong the lengths disagree and we
+        # fall back to no-AA trivial numbering rather than mis-pair residues to letters.
+        # TODO(weights): confirm the residue-row count equals len(sequence) once ESM3-open lands,
+        # and confirm whether real auth/label residue numbering is available to replace 1..n.
+        n_res = captured[0].shape[0]
+        seq = list(str(sequence)) if len(str(sequence)) == n_res else None
+        tokens = TokenMap.trivial(n_res, seq=seq)
         return RunOutput(
             model=self.name,
             n_tokens=captured[0].shape[0],

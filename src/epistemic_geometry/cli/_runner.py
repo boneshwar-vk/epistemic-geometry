@@ -32,7 +32,7 @@ from epistemic_geometry.controls import (
 )
 
 __all__ = ["RunContext", "load_config", "code_sha", "pkg_versions", "verify_split",
-           "DEFAULT_SEEDS"]
+           "assert_caches_under_split", "DEFAULT_SEEDS"]
 
 DEFAULT_SEEDS = [0, 1, 2, 3, 4]
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
@@ -130,6 +130,50 @@ def verify_split(split_path: str | None, expected_hash: str | None = None):
     return manifest, manifest.content_sha256
 
 
+def assert_caches_under_split(readers: dict, *, frozen_split_hash: str | None,
+                              split_path: str | None, analysis_split: str | None) -> None:
+    """HARD-STOP (M1): refuse analysis unless every cache was built under the frozen split.
+
+    The split-hash gate was decorative: an analysis verb loaded whatever ``split_tag`` was baked
+    into a cache, never cross-checking the cache's recorded ``split_hash`` against the frozen split
+    it claims to analyse -- so a cache frozen under a stale/leaky split was analysed anyway. This is
+    the binding, called by every analysis verb AFTER opening readers and BEFORE any probe fit.
+
+    Refuses (raises ``ValueError``), naming the frozen-split hash, the cache-recorded hash, and the
+    analysis split, when:
+      * the split is UNVERIFIABLE -- no frozen ``split_path`` was given, so there is no hash to bind
+        against (silently proceeding is the leakage hole this closes);
+      * a cache's MANIFEST records no ``split_hash`` (it cannot be shown to be built under the split);
+      * a cache's recorded ``split_hash`` disagrees with the frozen split's hash.
+    """
+    if not frozen_split_hash:
+        raise ValueError(
+            "leakage guard (M1): refusing to fit -- no verified frozen split is bound to this "
+            f"analysis (split_path={split_path!r}, analysis split={analysis_split!r}). A frozen, "
+            "hashed split manifest is REQUIRED before any fit (plumbing contract #4); the split "
+            "hash cannot be verified, so analysis is refused rather than silently proceeding. Set "
+            "the config's 'split_path' to the frozen split manifest the caches were built under."
+        )
+    for model, reader in readers.items():
+        recorded = reader.manifest.get("split_hash") if hasattr(reader, "manifest") else None
+        if not recorded or not str(recorded).strip():
+            raise ValueError(
+                f"leakage guard (M1): cache {model!r} records no split_hash in its MANIFEST, so it "
+                "cannot be shown to have been built under the frozen split "
+                f"({frozen_split_hash!r}); analysis split={analysis_split!r}. Rebuild the cache "
+                "under a frozen split (eg-cache with split_path) before analysing it."
+            )
+        if str(recorded) != str(frozen_split_hash):
+            raise ValueError(
+                "leakage guard (M1): split-hash binding FAILED before any fit. "
+                f"frozen-split hash = {frozen_split_hash!r} (from split_path={split_path!r}); "
+                f"cache-recorded split_hash = {recorded!r} for model {model!r}; "
+                f"analysis split = {analysis_split!r}. The cache was built under a DIFFERENT split "
+                "than the one being analysed -- refusing to fit (a stale/leaky split would "
+                "otherwise be analysed silently)."
+            )
+
+
 # --------------------------------------------------------------------------- #
 # RunContext
 # --------------------------------------------------------------------------- #
@@ -145,6 +189,7 @@ class RunContext:
     code_sha: str = ""
     split_hash: str | None = None
     split_manifest: object = None
+    split_path: str | None = None
     run_dir: str = ""
     _meta_extra: dict = field(default_factory=dict)
 
@@ -162,8 +207,8 @@ class RunContext:
         assert_no_score_as_split_or_covariate(config)
         assert_category_not_model_output(config)
 
-        manifest, split_hash = verify_split(split_path or config.get("split_path"),
-                                             expected_split_hash)
+        resolved_split_path = split_path or config.get("split_path")
+        manifest, split_hash = verify_split(resolved_split_path, expected_split_hash)
 
         ctx = cls(
             phase=phase, quantity=quantity, split=split, config=config,
@@ -173,11 +218,23 @@ class RunContext:
             code_sha=code_sha(),
             split_hash=split_hash,
             split_manifest=manifest,
+            split_path=resolved_split_path,
         )
         ctx.run_dir = os.path.join(results_root, _safe(phase), _safe(quantity), _safe(split),
                                    ctx.run_id)
         os.makedirs(ctx.run_dir, exist_ok=True)
         return ctx
+
+    def bind_caches(self, readers: dict) -> None:
+        """Cross-check every cache's recorded split_hash against this run's frozen split (M1).
+
+        HARD-STOP before any fit: raises if the split is unverifiable, or if any cache was built
+        under a different split than the one being analysed. Every analysis verb calls this right
+        after opening its readers and before it fits anything -- this is the fit-time enforcement of
+        the leakage-safety gate the :class:`RunContext` docstring promises (plumbing contract #4).
+        """
+        assert_caches_under_split(readers, frozen_split_hash=self.split_hash,
+                                  split_path=self.split_path, analysis_split=self.split)
 
     # -- artifact writers -- #
     def path(self, *parts) -> str:

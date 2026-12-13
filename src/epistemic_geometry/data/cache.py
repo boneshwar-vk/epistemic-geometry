@@ -6,8 +6,9 @@ On-disk layout under ``cache_root/<model>/``:
   a flat (N_pairs, d_pair) fp16 array plus an index with columns ``row_i, row_j`` (global row
   indices). Never a dense L x L map.
 - ``meta.parquet`` -- one row per residue keyed by ``global_row_index``: identity/join columns
-  (model, chain_id, auth_resi, insertion_code, token_index, cluster_id, split_tag), ``category_*``
-  facets, nullable ground-truth columns (phi, psi, omega, helix_phase, rel_sasa, ss, ...), and
+  (model, chain_id, auth_resi, insertion_code, token_index, cluster_id, split_tag, ``aa`` the
+  residue's amino-acid identity for the M6 sequence-identity join check), ``category_*`` facets,
+  nullable ground-truth columns (phi, psi, omega, helix_phase, rel_sasa, ss, ...), and
   provenance-stamped model-score columns ``score__<producing_model>__<name>``.
 - ``MANIFEST.json`` -- {model, layers, d_single, d_pair, n_rows, split_hash, code_sha, created,
   sha256: {relative_file: hash}}.
@@ -33,9 +34,10 @@ from ..util import MATH, STORE, as_math
 
 __all__ = ["CacheWriter", "CacheReader", "AlignResult", "rows_from_run"]
 
-# Required identity/join columns always present in meta.parquet.
+# Required identity/join columns always present in meta.parquet. ``aa`` carries each residue's
+# amino-acid identity so a residue join can be sequence-checked (M6); "" means unknown.
 _IDENTITY_COLS = ["global_row_index", "model", "chain_id", "auth_resi", "insertion_code",
-                  "token_index", "cluster_id", "split_tag", "is_ligand", "is_modified"]
+                  "token_index", "cluster_id", "split_tag", "is_ligand", "is_modified", "aa"]
 # Candidate meta keys that flag an interface residue (for the interface-subset pair store).
 _INTERFACE_KEYS = ("is_interface", "category_interface", "interface")
 
@@ -47,7 +49,9 @@ class AlignResult:
     ``rows_a`` / ``rows_b`` are matched global_row_index arrays (same length, element-wise aligned)
     so ``reader_a.read_single(l, rows=rows_a)`` lines up with ``reader_b.read_single(l, rows=rows_b)``.
     ``coverage`` is the Jaccard overlap of the two residue key-sets (1.0 iff identical).
-    ``dropped`` counts what was NOT matched, by reason (ligand / modified / crop), never silently.
+    ``dropped`` counts what was NOT matched, by reason (ligand / modified / crop), never silently,
+    plus ``n_seq_checked`` / ``n_seq_mismatch`` -- the M6 sequence-identity audit of the matched
+    residues (a returned result always has ``n_seq_mismatch == 0``; a mismatch raises in ``align``).
     """
     rows_a: np.ndarray
     rows_b: np.ndarray
@@ -121,6 +125,7 @@ class CacheWriter:
             out.setdefault("token_index", ti)
             out.setdefault("cluster_id", None)
             out.setdefault("split_tag", None)
+            out.setdefault("aa", tinfo["aa"] if tinfo else "")
             out["is_ligand"] = bool(out.get("is_ligand", tinfo["is_ligand"] if tinfo else False))
             out["is_modified"] = bool(out.get("is_modified", tinfo["is_modified"] if tinfo else False))
             self._meta.append(out)
@@ -235,6 +240,16 @@ class CacheReader:
     def layers(self) -> list[int]:
         return list(self.manifest["layers"])
 
+    def split_hash(self):
+        """The frozen-split content hash this cache was built under (MANIFEST ``split_hash``).
+
+        Reader-side exposure of the write-side binding (``CacheWriter.finalize`` records it): an
+        analysis verb cross-checks this against the frozen split it is analysing BEFORE any fit, so a
+        cache built under a stale/leaky split is never silently analysed (M1 / plumbing contract #4).
+        Returns None if the MANIFEST carries no ``split_hash``.
+        """
+        return self.manifest.get("split_hash")
+
     def meta(self) -> pd.DataFrame:
         return self._meta.copy()
 
@@ -305,7 +320,7 @@ class CacheReader:
     def _join_index(self):
         """Residue join index for :meth:`align`.
 
-        Returns ``(ordered_keys, poly, dup, all_keys, lig_keys, mod_keys)`` where a key is
+        Returns ``(ordered_keys, poly, dup, all_keys, lig_keys, mod_keys, poly_aa)`` where a key is
         ``(chain_id, auth_resi, insertion_code)``:
         - ``ordered_keys`` -- every row's key in stored order (A/B ordering for the match).
         - ``poly``         -- {key: global_row_index} for POLYMER residues only (first occurrence);
@@ -315,6 +330,9 @@ class CacheReader:
                               would be arbitrary, so these are refused from the match and reported).
         - ``all_keys``     -- set of every key (polymer + ligand + modified), for the coverage union.
         - ``lig_keys``/``mod_keys`` -- keys carrying a ligand / modified-residue row (for reasons).
+        - ``poly_aa``      -- {key: amino-acid identity} for the matched polymer key (first
+                              occurrence); "" where the sequence is unknown. Feeds the M6
+                              sequence-identity assertion in :meth:`align`.
 
         This is the #1 silent-correctness guard: a ligand exploded into many atom rows (all sharing
         one residue key), a modified residue, or an insertion-coded residue must not be silently
@@ -327,6 +345,8 @@ class CacheReader:
         gri = m["global_row_index"].tolist()
         is_lig = m["is_ligand"].fillna(False).astype(bool).tolist()
         is_mod = m["is_modified"].fillna(False).astype(bool).tolist()
+        aa = (m["aa"].fillna("").astype(str).tolist() if "aa" in m.columns
+              else [""] * len(chain))
 
         ordered_keys = list(zip(chain, resi, ins))
         poly: dict = {}
@@ -334,7 +354,8 @@ class CacheReader:
         all_keys: set = set()
         lig_keys: set = set()
         mod_keys: set = set()
-        for k, r, lig, mod in zip(ordered_keys, gri, is_lig, is_mod):
+        poly_aa: dict = {}
+        for k, r, lig, mod, res_aa in zip(ordered_keys, gri, is_lig, is_mod, aa):
             all_keys.add(k)
             if lig:
                 lig_keys.add(k)
@@ -346,18 +367,28 @@ class CacheReader:
                 dup.add(k)  # duplicate polymer key -> ambiguous, refuse to match
             else:
                 poly[k] = int(r)
-        return ordered_keys, poly, dup, all_keys, lig_keys, mod_keys
+                poly_aa[k] = str(res_aa or "")
+        return ordered_keys, poly, dup, all_keys, lig_keys, mod_keys, poly_aa
 
-    def align(self, other: "CacheReader") -> AlignResult:
+    def align(self, other: "CacheReader", *, require_sequence_identity: bool = True) -> AlignResult:
         """Residue intersection of two caches + a coverage report + dropped-counts (never silent).
 
         Only POLYMER residues are matched. Ligand and modified residues -- and ambiguous
         (duplicated) residue keys -- are excluded from the match and reported in ``dropped`` with a
         reason, so nothing is silently mis-joined or dropped (M-S8). ``coverage`` is the Jaccard
         overlap of the two full residue key-sets (matched polymer residues / union of all keys).
+
+        SEQUENCE-IDENTITY ASSERTION (M6): matching on ``(chain, resi, icode)`` keys alone is fooled
+        by a CONSTANT residue-offset mis-join (His-tag, auth≠label numbering) -- it reads as high
+        coverage while every matched residue is the wrong one. So after matching, this asserts that
+        the matched residues' amino-acid identities (``aa``) agree wherever BOTH caches carry a known
+        sequence. Any disagreement RAISES (refusing the join) -- a silent high-coverage mis-join is a
+        correctness bug, caught here. Residues with an unknown ("") sequence on either side are not
+        asserted against (so synthetic / sequence-free caches are unaffected). Pass
+        ``require_sequence_identity=False`` only to inspect a known-mismatched join instead of raising.
         """
-        keys_a, poly_a, dup_a, all_a, lig_a, mod_a = self._join_index()
-        _keys_b, poly_b, dup_b, all_b, lig_b, mod_b = other._join_index()
+        keys_a, poly_a, dup_a, all_a, lig_a, mod_a, aa_a = self._join_index()
+        _keys_b, poly_b, dup_b, all_b, lig_b, mod_b, aa_b = other._join_index()
 
         ambiguous = dup_a | dup_b
         # matched set: polymer residues present (unambiguously) in BOTH, in A's stored order
@@ -371,12 +402,36 @@ class CacheReader:
         union = all_a | all_b
         coverage = (len(common_ordered) / len(union)) if union else 1.0
 
+        # M6: every matched residue whose AA identity is KNOWN on both sides must agree. A constant
+        # residue-offset mis-join lights up here (same keys, systematically different sequence) even
+        # though key-coverage looks high.
+        seq_mismatches = []
+        n_seq_checked = 0
+        for k in common_ordered:
+            a, b = str(aa_a.get(k, "") or ""), str(aa_b.get(k, "") or "")
+            if a and b:
+                n_seq_checked += 1
+                if a.upper() != b.upper():
+                    seq_mismatches.append((k, a, b))
+        if seq_mismatches and require_sequence_identity:
+            ex = ", ".join(f"{k}: {a!r}!={b!r}" for k, a, b in seq_mismatches[:5])
+            raise ValueError(
+                "cache align: SEQUENCE-IDENTITY mismatch at the residue join (M6) -- "
+                f"{len(seq_mismatches)} of {n_seq_checked} sequence-checked matched residues have "
+                f"disagreeing amino-acid identities (coverage {coverage:.3f} looked high). This is "
+                "the silent constant-offset mis-join (His-tag / auth≠label numbering) that a "
+                f"key-only Jaccard match cannot see. Examples (key: aa_a!=aa_b): {ex}"
+                f"{' ...' if len(seq_mismatches) > 5 else ''}. Refusing to return a mis-joined "
+                "alignment; fix the token-map residue numbering so keys identify the same residues."
+            )
+
         common_set = set(common_ordered)
         lig_any = lig_a | lig_b
         mod_any = mod_a | mod_b
         dropped = {"ligand": 0, "modified": 0, "crop": 0, "ambiguous": 0,
                    "a_only": len(all_a - all_b), "b_only": len(all_b - all_a),
-                   "n_common": len(common_ordered), "n_a": len(all_a), "n_b": len(all_b)}
+                   "n_common": len(common_ordered), "n_a": len(all_a), "n_b": len(all_b),
+                   "n_seq_checked": n_seq_checked, "n_seq_mismatch": len(seq_mismatches)}
         for k in union:
             if k in common_set:
                 continue  # matched polymer residue
@@ -412,11 +467,13 @@ def _normalize_token_map(token_map) -> dict:
                     "insertion_code": v.get("insertion_code", ""),
                     "is_ligand": bool(v.get("is_ligand", False)),
                     "is_modified": bool(v.get("is_modified", False)),
+                    "aa": "" if v.get("aa") is None else str(v.get("aa")),
                 }
             elif isinstance(v, (tuple, list)) and len(v) >= 5:
-                # (chain_id, auth_resi, insertion_code, is_ligand, is_modified)
+                # (chain_id, auth_resi, insertion_code, is_ligand, is_modified[, aa])
                 out[ti] = {"auth_resi": v[1], "insertion_code": v[2],
-                           "is_ligand": bool(v[3]), "is_modified": bool(v[4])}
+                           "is_ligand": bool(v[3]), "is_modified": bool(v[4]),
+                           "aa": "" if len(v) < 6 or v[5] is None else str(v[5])}
     return out
 
 
@@ -481,6 +538,7 @@ def rows_from_run(out, ground_truth: dict | None = None, strip_special: bool = T
     is_lig = list(tmap.is_ligand)
     is_mod = list(tmap.is_modified)
     tok_idx = list(tmap.token_index)
+    aa = list(tmap.aa) if getattr(tmap, "aa", None) is not None else [""] * n_tok
 
     # ground-truth columns, strictly token-indexed (a length mismatch is a join hazard -> refuse)
     gt: dict[str, np.ndarray] = {}
@@ -518,6 +576,9 @@ def rows_from_run(out, ground_truth: dict | None = None, strip_special: bool = T
             "insertion_code": (ins[i] or ""),
             "is_ligand": bool(is_lig[i]),
             "is_modified": bool(is_mod[i]),
+            # residue identity carried for polymer rows only (M6 sequence-identity join check);
+            # a ligand/modified row carries no residue sequence, so it stays "".
+            "aa": (str(aa[i]) if (polymer and aa[i] is not None) else ""),
         }
         if polymer:
             for k, arr in gt.items():
@@ -600,6 +661,8 @@ def _build_meta_frame(meta_rows: list[dict]) -> pd.DataFrame:
     df = df[_IDENTITY_COLS + rest]
     # insertion_code is a string column; normalise missing to "" so join keys are stable
     df["insertion_code"] = df["insertion_code"].fillna("").astype(str)
+    # aa is the residue identity used by the M6 sequence-identity join assertion; "" == unknown
+    df["aa"] = df["aa"].fillna("").astype(str)
     df["is_ligand"] = df["is_ligand"].fillna(False).astype(bool)
     df["is_modified"] = df["is_modified"].fillna(False).astype(bool)
     return df

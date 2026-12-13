@@ -75,11 +75,17 @@ class RepSpec:
 
 @dataclass
 class TokenMap:
-    """Maps each model token index -> (chain_id, auth_resi, insertion_code, is_ligand, is_modified).
+    """Maps each model token index -> (chain_id, auth_resi, insertion_code, is_ligand, is_modified, aa).
 
     The canonical residue join key (plumbing contract #1). Stored as parallel lists, one entry per
     model token, in model-token order. `token_index` is the model's own token position (0-based),
     which lets callers drop BOS/EOS/CLS or ligand/modified tokens before caching.
+
+    ``aa`` carries each residue's amino-acid identity (one-letter or three-letter code) so a
+    downstream residue JOIN can assert that two caches matched on ``(chain, resi, icode)`` describe
+    the SAME residue (M6). A constant residue-offset mis-join (His-tag, auth≠label numbering) reads
+    as high key-coverage while being silently wrong; carrying the sequence lets ``CacheReader.align``
+    catch it. ``aa`` is optional: an empty string means "unknown" and is never asserted against.
     """
 
     chain_id: list[str]
@@ -88,6 +94,7 @@ class TokenMap:
     is_ligand: list[bool]
     is_modified: list[bool]
     token_index: list[int] | None = None
+    aa: list[str] | None = None
 
     def __post_init__(self) -> None:
         n = len(self.chain_id)
@@ -98,6 +105,10 @@ class TokenMap:
             self.token_index = list(range(n))
         elif len(self.token_index) != n:
             raise ValueError("TokenMap token_index length mismatch")
+        if self.aa is None:
+            self.aa = [""] * n  # unknown sequence identity (never asserted against)
+        elif len(self.aa) != n:
+            raise ValueError("TokenMap aa length mismatch")
 
     def __len__(self) -> int:
         return len(self.chain_id)
@@ -112,13 +123,29 @@ class TokenMap:
                 "insertion_code": self.insertion_code[i],
                 "is_ligand": self.is_ligand[i],
                 "is_modified": self.is_modified[i],
+                "aa": self.aa[i],
             }
             for i in range(len(self))
         ]
 
     @classmethod
-    def trivial(cls, n_tokens: int, chain_id: str = "A", start_resi: int = 1) -> "TokenMap":
-        """A single-chain, gap-free, all-residue map (no ligands/modifications) — used by synthetic CI."""
+    def trivial(cls, n_tokens: int, chain_id: str = "A", start_resi: int = 1,
+                seq=None) -> "TokenMap":
+        """A single-chain, gap-free, all-residue map (no ligands/modifications) — used by synthetic CI.
+
+        ``seq`` (optional) is the per-residue amino-acid sequence (one entry per token). It carries
+        the residue IDENTITY so a residue join can be sequence-checked (M6) even when only trivial
+        structure numbering (1..n) is known — e.g. a sequence-only model whose input sequence is
+        known but whose author/label residue numbering is not. Omit it to leave the sequence unknown.
+        """
+        aa = None
+        if seq is not None:
+            seq = list(seq)
+            if len(seq) != n_tokens:
+                raise ValueError(
+                    f"TokenMap.trivial: seq length {len(seq)} != n_tokens {n_tokens}"
+                )
+            aa = [str(x) for x in seq]
         return cls(
             chain_id=[chain_id] * n_tokens,
             auth_resi=list(range(start_resi, start_resi + n_tokens)),
@@ -126,6 +153,7 @@ class TokenMap:
             is_ligand=[False] * n_tokens,
             is_modified=[False] * n_tokens,
             token_index=list(range(n_tokens)),
+            aa=aa,
         )
 
 
