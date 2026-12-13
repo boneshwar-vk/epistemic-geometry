@@ -38,6 +38,10 @@ _HF_MODEL_ID = "EvolutionaryScale/esm3-sm-open-v1"  # TODO(weights): confirm gat
 _WEIGHTS_ENV = "ESM3_WEIGHTS"  # TODO(weights): confirm env var / local path convention for cached weights
 _SPECIAL_TOKEN_OFFSET = 1  # TODO(weights): confirm leading BOS/CLS token count to strip from residue rows
 _HAS_TRAILING_EOS = True  # TODO(weights): confirm a trailing EOS token is appended (to strip)
+# API surface (method / attribute names) -- isolated here so no unverified fact is buried in run().
+_LOAD_ENTRYPOINT = "ESM3_sm_open_v1"  # TODO(weights): confirm esm.pretrained load entrypoint name
+_FORWARD_METHOD = "forward_sequence_only"  # TODO(weights): confirm the sequence-only forward method name
+_HIDDEN_STATES_ATTR = "hidden_states"  # TODO(weights): confirm per-layer residual attr (shape (n_layers, T, d))
 # ============================================================================ #
 
 
@@ -73,9 +77,9 @@ class ESM3Adapter(ModelAdapter):
                 f"pass weights_path=..., and ensure the HF model {_HF_MODEL_ID!r} is downloaded."
             ),
         )
-        # TODO(weights): confirm the real load API; this mirrors the documented ESM3 entry point.
         try:
-            model = esm.pretrained.ESM3_sm_open_v1(self.device)  # type: ignore[attr-defined]
+            # load entrypoint name is the isolated constant _LOAD_ENTRYPOINT (see top of module)
+            model = getattr(esm.pretrained, _LOAD_ENTRYPOINT)(self.device)  # type: ignore[attr-defined]
         except Exception as exc:  # pragma: no cover - needs gated weights
             raise AdapterDependencyError(
                 f"Failed to load ESM3-open ({self.model_id!r}). ESM3-open is gated — confirm access, "
@@ -95,18 +99,18 @@ class ESM3Adapter(ModelAdapter):
 
         sequence = inputs["sequence"] if isinstance(inputs, dict) else str(inputs)
 
-        # TODO(weights): confirm the real sequence-only forward + how to request residual activations
-        # at every layer and the structure-token logits, with the structure track disabled.
+        # Forward method / attribute names are the isolated constants _FORWARD_METHOD /
+        # _HIDDEN_STATES_ATTR (top of module): no unverified fact is buried in this logic.
         captured: dict[int, "np.ndarray"] = {}
         with torch.no_grad():
-            out = model.forward_sequence_only(  # type: ignore[attr-defined]
+            out = getattr(model, _FORWARD_METHOD)(  # type: ignore[attr-defined]
                 sequence, return_hidden_states=True, structure_track=not _STRUCTURE_TRACK_OFF
             )
 
         # strip leading/trailing special tokens to residue rows
         lo = _SPECIAL_TOKEN_OFFSET
         hi = -(1 if _HAS_TRAILING_EOS else 0) or None
-        hidden = out.hidden_states  # TODO(weights): confirm attribute name / shape (n_layers, T, d)
+        hidden = getattr(out, _HIDDEN_STATES_ATTR)
         for l in range(self.n_layers):
             h = hidden[l][lo:hi]
             captured[l] = h.detach().float().cpu().numpy()

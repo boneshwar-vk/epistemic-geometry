@@ -45,6 +45,15 @@ _CONFIDENCE_FIELDS = (  # TODO(weights): confirm the exact confidence field name
 )
 _HF_MODEL_ID = "boltz-community/boltz-2"  # TODO(weights): confirm distribution id / download route
 _WEIGHTS_ENV = "BOLTZ2_WEIGHTS"  # TODO(weights): confirm env var / local cache path convention
+# API surface (function / method / attribute names) -- isolated here, never buried in run().
+_LOAD_FN = "load_boltz2"  # TODO(weights): confirm the boltz load function name
+_PREDICT_METHOD = "predict"  # TODO(weights): confirm the forward/predict method name
+_SINGLE_REPR_ATTR = "single_repr"  # TODO(weights): confirm per-layer single-rep output attr (final recycle)
+_PAIR_REPR_ATTR = "pair_repr"  # TODO(weights): confirm per-layer interface-pair output attr (final recycle)
+_PAIR_INDEX_ATTR = "interface_pairs"  # TODO(weights): confirm interface (row_i,row_j) index attr
+_TOKEN_CHAIN_ATTR = "token_chain_ids"  # TODO(weights): confirm per-token chain id attr
+_TOKEN_RESI_ATTR = "token_resids"  # TODO(weights): confirm per-token residue id attr
+_TOKEN_LIGAND_ATTR = "token_is_ligand"  # TODO(weights): confirm per-token ligand flag attr
 # ============================================================================ #
 
 
@@ -85,8 +94,8 @@ class Boltz2Adapter(ModelAdapter):
             ),
         )
         try:
-            # TODO(weights): confirm the real load API and weights-path argument.
-            model = boltz.load_boltz2(self.weights_path, device=self.device)  # type: ignore[attr-defined]
+            # load function name is the isolated constant _LOAD_FN (see top of module)
+            model = getattr(boltz, _LOAD_FN)(self.weights_path, device=self.device)  # type: ignore[attr-defined]
         except Exception as exc:  # pragma: no cover - needs weights
             raise AdapterDependencyError(
                 f"Failed to load Boltz-2. Confirm the weights at {self.weights_path!r} (or set "
@@ -105,19 +114,22 @@ class Boltz2Adapter(ModelAdapter):
         model = self._load_model()
 
         with torch.no_grad():
-            # TODO(weights): confirm the forward API, how to pin recycles/seed, and how to request
-            # per-block single + pair activations at the final recycle.
-            out = model.predict(  # type: ignore[attr-defined]
+            # Method / attribute names are the isolated constants above; recycle+seed are the pinned
+            # self.n_recycle / self.seed (diffusion-determinism carve-out M-S9: these reps are the
+            # recycling TRUNK, deterministic given inputs+recycles -- cached at the FINAL recycle).
+            out = getattr(model, _PREDICT_METHOD)(  # type: ignore[attr-defined]
                 inputs,
                 recycling_steps=self.n_recycle,
                 seed=self.seed,
                 return_representations=True,
             )
 
-        single = {l: np.asarray(out.single_repr[l], dtype=np.float16) for l in range(self.n_layers)}
-        pair_index = np.asarray(out.interface_pairs, dtype=np.int64)  # (n_pairs, 2) row_i,row_j
+        single_src = getattr(out, _SINGLE_REPR_ATTR)
+        pair_src = getattr(out, _PAIR_REPR_ATTR)
+        single = {l: np.asarray(single_src[l], dtype=np.float16) for l in range(self.n_layers)}
+        pair_index = np.asarray(getattr(out, _PAIR_INDEX_ATTR), dtype=np.int64)  # (n_pairs, 2)
         pair = {
-            l: np.asarray(out.pair_repr[l], dtype=np.float16)  # already subset to interface pairs
+            l: np.asarray(pair_src[l], dtype=np.float16)  # already subset to interface pairs
             for l in range(self.n_layers)
         }
 
@@ -141,13 +153,16 @@ class Boltz2Adapter(ModelAdapter):
 
     @staticmethod
     def _token_map_from_output(out) -> TokenMap:  # pragma: no cover - needs weights
-        # TODO(weights): confirm Boltz-2 token metadata fields (chain, residue id, ligand flags).
-        n = len(out.token_chain_ids)
+        # Token-metadata attribute names are the isolated constants _TOKEN_*_ATTR (top of module).
+        chain_ids = list(getattr(out, _TOKEN_CHAIN_ATTR))
+        resids = list(getattr(out, _TOKEN_RESI_ATTR))
+        is_ligand = list(getattr(out, _TOKEN_LIGAND_ATTR))
+        n = len(chain_ids)
         return TokenMap(
-            chain_id=list(out.token_chain_ids),
-            auth_resi=list(out.token_resids),
+            chain_id=chain_ids,
+            auth_resi=resids,
             insertion_code=[""] * n,
-            is_ligand=list(out.token_is_ligand),
+            is_ligand=is_ligand,
             is_modified=[False] * n,
             token_index=list(range(n)),
         )

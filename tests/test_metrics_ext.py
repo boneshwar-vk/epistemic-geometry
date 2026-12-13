@@ -67,6 +67,30 @@ def test_delong_ci_brackets_separable_auroc():
     assert metrics.delong_ci(scores, np.ones(240, dtype=int)) == (0.5, 0.0, 1.0)
 
 
+def test_delong_ci_variance_matches_bootstrap_reference():
+    # Item 5 reference check: the DeLong analytic SE must agree with an INDEPENDENT bootstrap
+    # SE (different method) on a representative sample, locking the variance against refactors.
+    rng = np.random.default_rng(7)
+    m, n = 120, 100
+    pos = rng.normal(1.3, 1.0, m)
+    neg = rng.normal(0.0, 1.0, n)
+    scores = np.r_[pos, neg]
+    labels = np.r_[np.ones(m), np.zeros(n)].astype(int)
+    auc, lo, hi = metrics.delong_ci(scores, labels)
+    z = metrics._norm_ppf(0.975)
+    delong_se = (hi - lo) / (2.0 * z)
+    # stratified (per-class) bootstrap SE of the AUC
+    boot = []
+    for b in range(400):
+        rb = np.random.default_rng(1000 + b)
+        ps = pos[rb.integers(0, m, m)]
+        ng = neg[rb.integers(0, n, n)]
+        boot.append(metrics.auroc(np.r_[ps, ng], labels))
+    boot_se = float(np.std(boot, ddof=1))
+    assert abs(delong_se - boot_se) / boot_se < 0.25        # two methods agree within 25%
+    assert abs(auc - metrics.auroc(scores, labels)) < 1e-9  # point estimate consistent
+
+
 def test_principal_angles_and_random_null():
     rng = np.random.default_rng(3)
     d = 12
@@ -100,6 +124,129 @@ def test_betti_circle_vs_cluster():
     b_blob = metrics.betti(blob, maxdim=2)
     assert b_circle[0] == 1 and b_circle[1] == 1      # one loop
     assert b_blob[1] == 0                             # no loop in a gaussian blob
+
+
+def test_depth_star_flat_degenerate_is_neutral_not_shallow():
+    # A flat / degenerate decodability curve has NO localized peak. The OLD argmax estimator
+    # returned the FIRST index on a tie -> depth 0.0 (shallowest), a systematic thumb toward
+    # delta_ell < 0 (the headline direction). It must now return the neutral midpoint 0.5.
+    L = 10
+    assert metrics.depth_star({l: 0.5 for l in range(L)}, L) == 0.5      # flat non-decodable
+    assert metrics.depth_star({l: 1.0 for l in range(L)}, L) == 0.5      # decodable EVERYWHERE
+    assert metrics.depth_star({l: -0.02 for l in range(L)}, L) == 0.5    # flat ~0 R2 (any level)
+    # delta_ell must no longer be slammed to a strong-negative value by a flat truth curve.
+    flat = {l: 0.5 for l in range(8)}
+    late = {l: float(np.exp(-((l - 6) ** 2) / 2.0)) for l in range(8)}
+    assert metrics.delta_ell(flat, late, 8) > -0.6                       # was ~-0.88 under argmax
+    # and a flat truth is caught by the prominence degeneracy flag so the cell can be greyed
+    assert metrics.peak_prominence(flat) < 0.05
+    assert metrics.peak_prominence(late) > 0.5
+
+
+def test_depth_star_tie_and_plateau_use_midpoint():
+    # Two equal maxima (symmetric bimodal) -> the midpoint, not the first peak.
+    bimodal = {0: 0.0, 1: 0.5, 2: 1.0, 3: 0.5, 4: 0.0, 5: 0.5, 6: 1.0, 7: 0.5, 8: 0.0}
+    assert abs(metrics.depth_star(bimodal, 9) - 0.5) < 0.02
+    # A flat top-plateau -> its midpoint (a saturation-like reading), not its shallow edge.
+    plateau = {0: 0.0, 1: 0.3, 2: 0.7, 3: 1.0, 4: 1.0, 5: 1.0, 6: 0.7, 7: 0.3, 8: 0.0}
+    assert abs(metrics.depth_star(plateau, 9) - 0.5) < 0.02
+
+
+def _depth_star_flat_kernel(by_layer, L):
+    """Reference estimator with a FLAT 3-point kernel + the same flat/tie handling: used only
+    to prove the reported sign of delta_ell does NOT depend on the smoothing-kernel weights."""
+    layers = np.array(sorted(by_layer), float)
+    vals = np.array([by_layer[int(k)] for k in layers], float)
+    n = len(vals)
+    if n == 1:
+        return float(np.clip(layers[0] / max(L - 1, 1), 0, 1))
+    pad = np.r_[vals[0], vals, vals[-1]]
+    sm = (pad[:-2] + pad[1:-1] + pad[2:]) / 3.0
+    vmax = float(sm.max()); spread = vmax - float(sm.min())
+    if spread <= 0:
+        return 0.5
+    near = np.where(sm >= vmax - (1e-9 + 1e-3 * spread))[0]
+    pk = float(near.mean()) if near.size > 1 else float(np.argmax(sm))
+    return float(np.clip(np.interp(pk, np.arange(n, dtype=float), layers) / max(L - 1, 1), 0, 1))
+
+
+def test_depth_star_sign_is_kernel_invariant_on_few_layers():
+    # The builder swapped to a center-weighted kernel because a flat kernel "flipped the sign"
+    # on few-layer data. That must have been a flat/tie artifact, not a real kernel dependence:
+    # with explicit flat/tie handling the SIGN of delta_ell for clearly-separated planted peaks
+    # must agree between the two kernels (and recover the planted sign) on L in {3,4,5,6}.
+    rng = np.random.default_rng(0)
+    for _ in range(400):
+        L = int(rng.integers(3, 7))
+        a, b = 0, L - 1                       # maximally separated early vs late peaks
+        truth = {int(l): float(np.exp(-((l - a) ** 2) / 1.2)) + 0.02 * rng.standard_normal() for l in range(L)}
+        score = {int(l): float(np.exp(-((l - b) ** 2) / 1.2)) + 0.02 * rng.standard_normal() for l in range(L)}
+        de_center = metrics.delta_ell(truth, score, L)
+        de_flat = _depth_star_flat_kernel(truth, L) - _depth_star_flat_kernel(score, L)
+        assert de_center < 0 and de_flat < 0            # both recover the planted (truth-earlier) sign
+        assert np.sign(de_center) == np.sign(de_flat)   # sign is not a kernel artifact
+
+
+def test_depth_star_fractional_depth_noncontiguous_layers():
+    # Operates in FRACTIONAL depth even when only a subset of layers is cached.
+    bl = {10: 0.1, 20: 0.95, 30: 0.2}       # peak at raw layer 20 of a 48-layer model
+    ds = metrics.depth_star(bl, 48)
+    assert 0.0 <= ds <= 1.0
+    assert abs(ds - 20 / 47) < 0.06
+
+
+def test_circular_corr_split_is_unbiased_and_leakage_safe():
+    # Under the null (hat independent of truth) the TRAIN-fit/TEST-score form must sit near 0
+    # for small N, where the fit+score-on-same form inflates toward the +-0.15 GO margin.
+    same, split = [], []
+    for s in range(300):
+        rng = np.random.default_rng(s)
+        a_tr, b_tr = rng.uniform(0, 2 * np.pi, 40), rng.uniform(0, 2 * np.pi, 40)
+        a_te, b_te = rng.uniform(0, 2 * np.pi, 40), rng.uniform(0, 2 * np.pi, 40)
+        same.append(metrics.circular_corr_up_to_isometry(a_te, b_te))
+        split.append(metrics.circular_corr_up_to_isometry_split(a_tr, b_tr, a_te, b_te))
+    assert abs(np.mean(split)) < 0.03                         # unbiased
+    assert np.mean(np.abs(same)) > 1.6 * np.mean(np.abs(split))  # fit+score-same is inflated
+    # Shuffle leakage: a genuinely aligned recovery survives train-fit/test-score, but
+    # shuffling the TEST truth labels must collapse it (the gauge cannot re-fish from test).
+    rng = np.random.default_rng(1)
+    th = rng.uniform(0, 2 * np.pi, 400)
+    hat = -th + 0.6 + 0.05 * rng.standard_normal(400)          # true up-to-isometry copy
+    real = metrics.circular_corr_up_to_isometry_split(th[:250], hat[:250], th[250:], hat[250:])
+    shuffled = metrics.circular_corr_up_to_isometry_split(
+        th[:250], hat[:250], th[250:][rng.permutation(150)], hat[250:])
+    assert real > 0.95 and abs(shuffled) < 0.2
+
+
+def test_toroidal_corr_split_aligns_and_nulls():
+    rng = np.random.default_rng(2)
+    t1 = rng.uniform(0, 2 * np.pi, 600); t2 = rng.uniform(0, 2 * np.pi, 600)
+    true2 = np.c_[t1, t2]
+    hat2 = np.c_[-t1 + 0.7, t2 + 1.3] + 0.03 * rng.standard_normal((600, 2))   # per-factor O(2)
+    sc = metrics.toroidal_corr_split(true2[:400], hat2[:400], true2[400:], hat2[400:])
+    assert sc > 0.95
+    # swap recovered on train, scored on test
+    hsw = np.c_[t2 + 0.4, -t1 + 2.0] + 0.03 * rng.standard_normal((600, 2))
+    assert metrics.toroidal_corr_split(true2[:400], hsw[:400], true2[400:], hsw[400:]) > 0.95
+    # null: independent angles -> ~0 on test
+    rnd = rng.uniform(0, 2 * np.pi, (600, 2))
+    assert metrics.toroidal_corr_split(true2[:400], rnd[:400], true2[400:], rnd[400:]) < 0.2
+
+
+def test_betti_does_not_overclaim_torus():
+    # betti is a coarse circle/blob heuristic. It must read a clean circle as (1, 1, 0) and
+    # NOT invent a cavity (b2) on it, and may detect a torus ONLY when the factors are
+    # variance-separated (distinct radii) -- an equal-radius torus is allowed to MISS.
+    rng = np.random.default_rng(3)
+    th = np.linspace(0, 2 * np.pi, 80, endpoint=False)
+    circle = np.c_[np.cos(th), np.sin(th)] + 0.02 * rng.standard_normal((80, 2))
+    assert metrics.betti(circle, maxdim=2) == (1, 1, 0)      # no false b2 on a single loop
+    t1 = np.linspace(0, 2 * np.pi, 40, endpoint=False); t2 = t1.copy()
+    T1, T2 = np.meshgrid(t1, t2)
+    tor = np.c_[np.cos(T1).ravel(), np.sin(T1).ravel(),
+                0.45 * np.cos(T2).ravel(), 0.45 * np.sin(T2).ravel()]   # distinct radii
+    b = metrics.betti(tor, maxdim=2)
+    assert b[1] >= 1                                         # the honest, documented case
 
 
 def _run_all():

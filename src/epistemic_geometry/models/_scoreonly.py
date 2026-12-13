@@ -17,10 +17,16 @@ from .base import ModelAdapter, RunOutput, TokenMap
 
 __all__ = ["ScoreOnlyAdapter", "parse_cif_residues", "token_map_from_cif", "load_confidence_json"]
 
-# mmCIF _atom_site columns we read. These are standard mmCIF names (not model-specific), but the
-# representative-atom convention is a choice.
+# ============================================================================ #
+# UNVERIFIED FACTS for the score-only mmCIF reader -- isolated here, not buried in logic.
+# mmCIF _atom_site column names are standard, but these conventions are choices to confirm.
+# ============================================================================ #
 _REP_ATOM = "CA"  # TODO(weights): confirm representative atom per polymer residue (CA for proteins)
 _WATER_COMPS = {"HOH", "WAT", "DOD"}
+# Modified-residue detection from het-polymer rows is not yet wired; a single isolated default so
+# the fact is not buried inside parse_cif_residues().
+_DETECT_MODIFIED_DEFAULT = False  # TODO(weights): confirm modified-residue detection from het polymer rows
+# ============================================================================ #
 
 
 def _iter_atom_site_rows(path: str):
@@ -126,7 +132,7 @@ def parse_cif_residues(path: str) -> list[dict]:
                 "insertion_code": ins,
                 "comp_id": comp,
                 "is_ligand": bool(is_het),
-                "is_modified": False,  # TODO(weights): confirm modified-residue detection from het polymer rows
+                "is_modified": _DETECT_MODIFIED_DEFAULT,  # isolated constant; see top of module
             }
         )
     return residues

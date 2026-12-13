@@ -18,7 +18,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-__all__ = ["TargetSpec", "REGISTRY", "FAMILIES", "ISOMETRIES", "LEVELS", "MODEL_SCORE_NAMES"]
+__all__ = ["TargetSpec", "REGISTRY", "FAMILIES", "ISOMETRIES", "LEVELS", "MODEL_SCORE_NAMES",
+           "score_column"]
 
 FAMILIES = ("real", "model_score")
 LEVELS = ("residue", "pair", "global")
@@ -80,6 +81,27 @@ REGISTRY: dict[str, TargetSpec] = {
     "pae":      TargetSpec("pae",      "model_score", "pair",    "monotone", _MS, reduction="mean"),
     "ipsae":    TargetSpec("ipsae",    "model_score", "pair",    "monotone", _MS, reduction="mean"),
     "affinity": TargetSpec("affinity", "model_score", "global",  "monotone", _MS),
+    # ESM3's SECOND confidence signal (M6): structure-token predictive entropy, a per-residue
+    # confidence `c` cached alongside seq-only pLDDT with provenance (score__esm3__struct_entropy).
+    # Lower entropy == more confident, so it reads as a monotone confidence axis like pLDDT.
+    "struct_entropy": TargetSpec("struct_entropy", "model_score", "residue", "monotone", "esm3",
+                                 reduction="mean"),
 }
 
 MODEL_SCORE_NAMES = tuple(name for name, spec in REGISTRY.items() if spec.is_model_score)
+
+
+def score_column(producing_model: str, name: str) -> str:
+    """Provenance-stamped meta column for a model score, for ANY (model, name) pair.
+
+    ``TargetSpec.score_column()`` uses the registry's single canonical producer, so the same
+    score emitted by more than one model (e.g. pLDDT from BOTH esm3 and boltz2) is not uniquely
+    addressable through it. Use this resolver to name a specific producer's column — e.g.
+    ``score_column("esm3", "plddt") == "score__esm3__plddt"`` vs
+    ``score_column("boltz2", "plddt") == "score__boltz2__plddt"``. Both the within-model
+    truth-vs-confidence leg and the non-circular cross-model leg depend on addressing a
+    particular producing model, not just a score name.
+    """
+    if not producing_model:
+        raise ValueError("producing_model is required (model scores are provenance-stamped)")
+    return f"score__{producing_model}__{name}"

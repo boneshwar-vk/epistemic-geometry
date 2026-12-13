@@ -320,6 +320,228 @@ def test_targets_registry_sanity():
         pass
 
 
+# --------------------------------------------------------------------------- #
+# cache.align: the #1 silent-killer join — ligand explosion + insertion code + chain break.
+# Asserts nothing is silently mis-joined and coverage/dropped are honest (plumbing #1, M-S8).
+# --------------------------------------------------------------------------- #
+def test_align_ligand_insertion_chainbreak_no_misjoin():
+    with tempfile.TemporaryDirectory() as root:
+        layers = [0]
+        # cache mA: chain A with an INSERTION code (10 and 10A), a CHAIN BREAK (11 -> 20, 12..19
+        # missing density), and a MODIFIED residue (30). No ligands.
+        wa = CacheWriter(root, "mA", d_single=2, d_pair=None, layers=layers)
+        metaA = [
+            {"auth_resi": 10, "insertion_code": "",  "token_index": 0},
+            {"auth_resi": 10, "insertion_code": "A", "token_index": 1},  # insertion
+            {"auth_resi": 11, "insertion_code": "",  "token_index": 2},
+            {"auth_resi": 20, "insertion_code": "",  "token_index": 3},  # after a chain break
+            {"auth_resi": 30, "insertion_code": "",  "token_index": 4, "is_modified": True},
+        ]
+        wa.add_chain("A", None, {0: np.zeros((5, 2), np.float32)}, None, metaA)
+        wa.finalize("split_a", "code_a")
+
+        # cache mB: same protein residues EXCEPT 20 is cropped out; same modified residue 30; PLUS a
+        # ligand (chain L, resi 1) that EXPLODES into 3 atom rows all sharing key (L,1,"").
+        wb = CacheWriter(root, "mB", d_single=2, d_pair=None, layers=layers)
+        metaB = [
+            {"auth_resi": 10, "insertion_code": "",  "token_index": 0},
+            {"auth_resi": 10, "insertion_code": "A", "token_index": 1},
+            {"auth_resi": 11, "insertion_code": "",  "token_index": 2},
+            {"auth_resi": 30, "insertion_code": "",  "token_index": 3, "is_modified": True},
+        ]
+        wb.add_chain("A", None, {0: np.zeros((4, 2), np.float32)}, None, metaB)
+        ligB = [
+            {"auth_resi": 1, "insertion_code": "", "token_index": 0, "is_ligand": True},
+            {"auth_resi": 1, "insertion_code": "", "token_index": 1, "is_ligand": True},  # atom 2
+            {"auth_resi": 1, "insertion_code": "", "token_index": 2, "is_ligand": True},  # atom 3
+        ]
+        wb.add_chain("L", None, {0: np.zeros((3, 2), np.float32)}, None, ligB)
+        wb.finalize("split_b", "code_b")
+
+        ra, rb = CacheReader(root, "mA"), CacheReader(root, "mB")
+        res = ra.align(rb)
+
+        # exactly 3 polymer residues match: 10(""), 10("A"), 11 — insertion 10A is NOT collapsed
+        assert len(res.rows_a) == len(res.rows_b) == 3
+        ma, mb = ra.meta().set_index("global_row_index"), rb.meta().set_index("global_row_index")
+        matched_a = ma.loc[list(res.rows_a)]
+        matched_b = mb.loc[list(res.rows_b)]
+        assert list(matched_a["auth_resi"]) == [10, 10, 11]
+        assert list(matched_a["insertion_code"]) == ["", "A", ""]
+        # the aligned pair is residue-for-residue identical (no mis-join)
+        assert list(matched_a["auth_resi"]) == list(matched_b["auth_resi"])
+        assert list(matched_a["insertion_code"]) == list(matched_b["insertion_code"])
+        # no ligand/modified row leaked into the matched set
+        assert not matched_b["is_ligand"].any() and not matched_b["is_modified"].any()
+        assert not matched_a["is_modified"].any()
+
+        # coverage honesty: union of all keys = {10, 10A, 11, 20, 30, (L,1)} = 6 ; matched = 3
+        assert abs(res.coverage - 0.5) < 1e-9
+        d = res.dropped
+        assert d["crop"] == 1       # resi 20 present only in A (chain-break / crop)
+        assert d["modified"] == 1   # resi 30 modified on both sides -> never matched
+        assert d["ligand"] == 1     # the ligand key (3 atom rows) reported once, never matched
+        assert d["ambiguous"] == 0
+        assert d["a_only"] == 1 and d["b_only"] == 1
+        assert d["n_common"] == 3
+
+
+def test_align_duplicate_polymer_key_is_ambiguous_not_silently_matched():
+    """A buggy token map that assigns one (chain,resi,ins) to two polymer rows must be REPORTED
+    ambiguous and refused from the match — never silently first-matched (nothing mis-joined)."""
+    with tempfile.TemporaryDirectory() as root:
+        layers = [0]
+        wc = CacheWriter(root, "mC", d_single=2, d_pair=None, layers=layers)
+        metaC = [  # duplicate polymer key (A,5,"") on two distinct rows
+            {"auth_resi": 5, "insertion_code": "", "token_index": 0},
+            {"auth_resi": 5, "insertion_code": "", "token_index": 1},
+        ]
+        wc.add_chain("A", None, {0: np.zeros((2, 2), np.float32)}, None, metaC)
+        wc.finalize("s", "c")
+        wd = CacheWriter(root, "mD", d_single=2, d_pair=None, layers=layers)
+        wd.add_chain("A", None, {0: np.zeros((1, 2), np.float32)},
+                     None, [{"auth_resi": 5, "insertion_code": "", "token_index": 0}])
+        wd.finalize("s", "c")
+
+        res = CacheReader(root, "mC").align(CacheReader(root, "mD"))
+        assert len(res.rows_a) == 0            # ambiguous key refused from the match
+        assert res.dropped["ambiguous"] == 1
+        assert abs(res.coverage - 0.0) < 1e-9
+
+
+# --------------------------------------------------------------------------- #
+# split-before-anything: finalize refuses a cache with no frozen split hash (plumbing #4/#8)
+# --------------------------------------------------------------------------- #
+def test_finalize_requires_split_hash_and_code_sha():
+    with tempfile.TemporaryDirectory() as root:
+        for bad in ("", "   ", None):
+            w = CacheWriter(root, "m", d_single=2, d_pair=None, layers=[0])
+            w.add_chain("A", None, {0: np.zeros((1, 2), np.float32)}, None,
+                        [{"auth_resi": 1, "token_index": 0}])
+            try:
+                w.finalize(split_hash=bad, code_sha="c")
+                assert False, f"expected ValueError for split_hash={bad!r}"
+            except ValueError as e:
+                assert "split" in str(e).lower()
+        # and a missing code_sha is refused too (complete run metadata)
+        w = CacheWriter(root, "m2", d_single=2, d_pair=None, layers=[0])
+        w.add_chain("A", None, {0: np.zeros((1, 2), np.float32)}, None,
+                    [{"auth_resi": 1, "token_index": 0}])
+        try:
+            w.finalize(split_hash="ok", code_sha="")
+            assert False, "expected ValueError for empty code_sha"
+        except ValueError as e:
+            assert "code_sha" in str(e).lower()
+
+
+# --------------------------------------------------------------------------- #
+# determinism + integrity: re-cache reproduces byte-identical data; MANIFEST sha256 is a real gate
+# --------------------------------------------------------------------------- #
+def _det_cache(root, model):
+    w = CacheWriter(root, model, d_single=4, d_pair=None, layers=[0, 2])
+    rng = np.random.default_rng(12345)  # fixed -> identical arrays on every call
+    meta = [{"auth_resi": i, "token_index": i, "cluster_id": "c1", "split_tag": "train"}
+            for i in range(1, 6)]
+    single = {l: rng.standard_normal((5, 4)).astype(np.float32) for l in (0, 2)}
+    w.add_chain("A", None, single, None, meta)
+    return w.finalize("splithash", "codesha")
+
+
+def test_deterministic_recache_reproduces_sha256():
+    with tempfile.TemporaryDirectory() as r1, tempfile.TemporaryDirectory() as r2:
+        m1 = _det_cache(r1, "m")
+        m2 = _det_cache(r2, "m")
+        # the fp16 layer memmaps re-cache to byte-identical files (determinism gate, plumbing #8)
+        for rel in ["single/layer_0.f16.npy", "single/layer_2.f16.npy"]:
+            assert m1["sha256"][rel] == m2["sha256"][rel], rel
+            import hashlib
+            with open(os.path.join(r1, "m", rel), "rb") as f:
+                assert hashlib.sha256(f.read()).hexdigest() == m1["sha256"][rel]
+        # read-back values are identical across the two independent caches
+        a1, _ = CacheReader(r1, "m").read_single(0)
+        a2, _ = CacheReader(r2, "m").read_single(0)
+        assert np.array_equal(a1, a2)
+
+
+def test_cache_verify_integrity_detects_tamper():
+    with tempfile.TemporaryDirectory() as root:
+        _det_cache(root, "m")
+        r = CacheReader(root, "m")
+        assert r.verify_integrity() is True
+        # tamper with a stored file -> integrity check must catch it (never silent)
+        victim = os.path.join(root, "m", "single", "layer_0.f16.npy")
+        with open(victim, "ab") as f:
+            f.write(b"\x00\x00")
+        try:
+            CacheReader(root, "m").verify_integrity()
+            assert False, "expected ValueError on tampered cache"
+        except ValueError as e:
+            assert "sha256" in str(e).lower() or "integrity" in str(e).lower()
+
+
+# --------------------------------------------------------------------------- #
+# M-H1 leakage lint: a model score may never be a split, covariate, OR facet/category
+# --------------------------------------------------------------------------- #
+def test_freeze_split_rejects_model_score_covariate_and_facet():
+    base = {"train_frac": 0.6, "val_frac": 0.2, "test_frac": 0.2}
+    # model-score covariate (provenance-stamped column) is refused
+    spec_cov = SplitSpec(name="c", method="cath_domain",
+                         params={**base, "covariates": ["n_eff", "score__boltz2__plddt"]})
+    try:
+        freeze_split(spec_cov, _split_items())
+        assert False, "expected ValueError for model-score covariate"
+    except ValueError as e:
+        assert "covariate" in str(e).lower() and "model score" in str(e).lower()
+    # model-score facet/category is refused (categories come from annotation, never a model output)
+    spec_fac = SplitSpec(name="f", method="cath_domain",
+                         params={**base, "facets": ["plddt"]})
+    try:
+        freeze_split(spec_fac, _split_items())
+        assert False, "expected ValueError for model-score facet"
+    except ValueError as e:
+        assert "facet" in str(e).lower()
+    # the ESM3 structure-token entropy counts as a model score too (M6)
+    spec_ent = SplitSpec(name="e", method="cath_domain",
+                         params={**base, "covariates": ["struct_entropy"]})
+    try:
+        freeze_split(spec_ent, _split_items())
+        assert False, "expected ValueError for struct_entropy covariate"
+    except ValueError:
+        pass
+    # a legitimate (non-score) covariate/facet is accepted
+    ok = SplitSpec(name="ok", method="cath_domain",
+                   params={**base, "covariates": ["n_eff"], "facets": ["cath_class"]})
+    assert freeze_split(ok, _split_items()).verify()
+
+
+# --------------------------------------------------------------------------- #
+# M6: BOTH ESM3 confidence signals round-trip through the cache with provenance, usable as `c`
+# --------------------------------------------------------------------------- #
+def test_esm3_both_confidence_signals_provenance_roundtrip():
+    with tempfile.TemporaryDirectory() as root:
+        w = CacheWriter(root, "esm3", d_single=2, d_pair=None, layers=[0])
+        meta = [
+            {"auth_resi": 1, "token_index": 0, "split_tag": "test",
+             "score__esm3__plddt": 0.91, "score__esm3__struct_entropy": 0.12},
+            {"auth_resi": 2, "token_index": 1, "split_tag": "test",
+             "score__esm3__plddt": 0.40, "score__esm3__struct_entropy": 1.80},
+        ]
+        w.add_chain("A", None, {0: np.zeros((2, 2), np.float32)}, None, meta)
+        w.finalize("s", "c")
+        meta_df = CacheReader(root, "esm3").meta()
+        # BOTH provenance-stamped confidence columns survive (M6)
+        assert "score__esm3__plddt" in meta_df.columns
+        assert "score__esm3__struct_entropy" in meta_df.columns
+        assert abs(meta_df["score__esm3__struct_entropy"].iloc[1] - 1.80) < 1e-6
+
+        # and the registry can name entropy as a confidence target `c` with correct provenance
+        ent = REGISTRY["struct_entropy"]
+        assert ent.family == "model_score" and ent.is_model_score
+        assert ent.producing_model == "esm3"
+        assert ent.score_column() == "score__esm3__struct_entropy"
+        assert "plddt" in REGISTRY  # the first ESM3 confidence signal is nameable too
+
+
 def _run_all():
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in fns:

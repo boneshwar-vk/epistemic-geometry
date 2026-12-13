@@ -266,5 +266,100 @@ def test_score_only_parses_minimal_cif(tmp_path):
     assert sc["ptm"] == 0.8 and sc["iptm"] == 0.5
 
 
+# --------------------------------------------------------------------------- #
+# Recycle/seed pinning + the diffusion-determinism carve-out (M-S9, plumbing #2/#7)
+# --------------------------------------------------------------------------- #
+def test_boltz2_pins_recycle_seed_and_caches_trunk_not_diffusion():
+    ad = Boltz2Adapter()
+    # recycle + seed are pinned and exposed (cache at the final recycle)
+    assert isinstance(ad.n_recycle, int) and ad.n_recycle >= 1
+    assert isinstance(ad.seed, int)
+    # the probed reps are the RECYCLING TRUNK (deterministic given inputs+recycles), NOT diffusion:
+    # the carve-out forbids claiming determinism where diffusion noise enters.
+    assert ad.forward_protocol == "iterative"
+    # the pins are instance-settable (so conditions can share identical recycle/seed/noise)
+    other = Boltz2Adapter(n_recycle=5, seed=7)
+    assert other.n_recycle == 5 and other.seed == 7
+
+
+def test_activation_probed_adapters_never_read_a_diffusion_forward():
+    """Diffusion reps are seed/noise-dependent; the carve-out says we never cache activations from a
+    diffusion forward. So every activation-probed adapter must use full_visible or iterative."""
+    probed = [
+        SyntheticAdapter(n_layers=4, d_single=16, truth_layer=3, score_layer=0),
+        ESM3Adapter(),
+        Boltz2Adapter(),
+    ]
+    for ad in probed:
+        assert ad.is_activation_probed is True
+        assert ad.forward_protocol in ("full_visible", "iterative"), (ad.name, ad.forward_protocol)
+        assert ad.forward_protocol != "diffusion"
+
+
+def test_score_only_adapters_are_diffusion_and_unprobed():
+    """AF3/Protenix are diffusion decoders consumed SCORE-ONLY: no activation caching, so no
+    determinism is claimed on the diffusion reps (carve-out respected)."""
+    for cls in (AF3Adapter, ProtenixAdapter):
+        ad = cls()
+        assert ad.is_activation_probed is False
+        assert ad.forward_protocol == "diffusion"
+
+
+# --------------------------------------------------------------------------- #
+# M6: the ESM3 adapter passes BOTH confidence signals through as `c`
+# --------------------------------------------------------------------------- #
+def test_esm3_extract_scores_carries_both_confidence_signals():
+    ad = ESM3Adapter()
+    # run() needs torch+weights; the plumbing from a RunOutput is weight-free and is what the cache
+    # stamps with provenance. Both pLDDT and structure-token predictive entropy must survive.
+    out = RunOutput(
+        model="esm3", n_tokens=3, forward_protocol="full_visible", tokens=TokenMap.trivial(3),
+        single=None,
+        scores={"plddt": np.array([0.9, 0.5, 0.3]), "struct_entropy": np.array([0.1, 1.2, 2.0])},
+    )
+    sc = ad.extract_scores(out)
+    assert set(sc) == {"plddt", "struct_entropy"}
+    assert np.allclose(sc["struct_entropy"], [0.1, 1.2, 2.0])
+
+
+# --------------------------------------------------------------------------- #
+# Score-only mmCIF parse: ligand ATOM EXPLOSION collapses to one residue token; isolated constant
+# --------------------------------------------------------------------------- #
+def test_scoreonly_multiatom_ligand_collapses_and_modified_is_isolated_constant():
+    from epistemic_geometry.models import _scoreonly
+
+    # the modified-residue default is an ISOLATED top-level constant, not buried in logic (item 6)
+    assert hasattr(_scoreonly, "_DETECT_MODIFIED_DEFAULT")
+    assert _scoreonly._DETECT_MODIFIED_DEFAULT is False
+
+
+def test_scoreonly_cif_ligand_atoms_collapse_to_one_token(tmp_path):
+    # a ligand (chain B, resi 1) with THREE HETATM atoms must become ONE ligand residue token
+    cif = tmp_path / "model.cif"
+    cif.write_text(
+        "data_test\n"
+        "loop_\n"
+        "_atom_site.group_PDB\n"
+        "_atom_site.label_atom_id\n"
+        "_atom_site.label_comp_id\n"
+        "_atom_site.auth_asym_id\n"
+        "_atom_site.auth_seq_id\n"
+        "_atom_site.pdbx_PDB_ins_code\n"
+        "ATOM   CA  MET A 1 ?\n"
+        "ATOM   CA  GLY A 2 ?\n"
+        "HETATM C1  LIG B 1 ?\n"
+        "HETATM C2  LIG B 1 ?\n"   # same ligand residue, 2nd atom
+        "HETATM O3  LIG B 1 ?\n"   # same ligand residue, 3rd atom
+    )
+    summary = tmp_path / "s.json"
+    summary.write_text('{"ptm": 0.7}')
+    out = AF3Adapter().run({"confidence_json": str(summary), "model_cif": str(cif)})
+    tm = AF3Adapter().token_map(out)
+    assert len(tm) == 3  # MET, GLY, and ONE collapsed ligand token (not 3 atoms)
+    assert tm.is_ligand == [False, False, True]
+    assert tm.is_modified == [False, False, False]  # isolated-constant default
+    assert tm.chain_id == ["A", "A", "B"]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([os.path.abspath(__file__), "-q"]))

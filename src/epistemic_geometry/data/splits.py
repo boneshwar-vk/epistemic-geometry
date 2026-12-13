@@ -30,8 +30,11 @@ SPLITS = ("train", "val", "test")
 # Confidently-wrong power gate (datasets.md "Minimum-N principle").
 CW_MIN_NEEDED = 45
 
-# Field-name tokens that mark a MODEL SCORE. A split may never be decided from one of these.
-_MODEL_SCORE_NAMES = ("plddt", "ptm", "iptm", "pae", "ipsae", "affinity")
+# Field-name tokens that mark a MODEL SCORE. A split may never be decided from -- nor may a
+# covariate / facet be -- one of these (M-H1). Includes the ESM3 structure-token predictive
+# entropy (a confidence signal, M6), so it too is refused as a split/covariate axis.
+_MODEL_SCORE_NAMES = ("plddt", "ptm", "iptm", "pae", "ipsae", "affinity",
+                      "struct_entropy", "entropy")
 
 
 def _is_model_score_field(name: str) -> bool:
@@ -172,9 +175,11 @@ def freeze_split(spec: SplitSpec, items: list[dict]) -> SplitManifest:
 
     covariate_fields = list(params.get("covariates", []))
     facet_fields = list(params.get("facets", []))
-    # Guard contract M-H1: a split may never be decided from a model score. We only ever use
-    # cluster_id / date / an explicit 'split'; assert none of those is a model-score field, and
-    # refuse a spec that tries to cluster or time-cut on a model score.
+    # Guard contract M-H1 (global invariant): a model score may NEVER be used as a split axis, a
+    # covariate, OR a facet/category. We only ever split on cluster_id / date / an explicit 'split';
+    # assert none of those is a model-score field, refuse a spec that tries to cluster or time-cut
+    # on a model score, and refuse any model-score covariate/facet (a category is an annotation,
+    # never a model output -- interfaces.md M-H1, assert_category_not_model_output).
     for banned_role, name in (("cluster", params.get("cluster_field", "cluster_id")),
                               ("time", params.get("date_field", "date"))):
         if _is_model_score_field(name):
@@ -182,6 +187,15 @@ def freeze_split(spec: SplitSpec, items: list[dict]) -> SplitManifest:
                 f"freeze_split: refusing to use model-score field {name!r} as the {banned_role} "
                 "key -- a model score may never be a split axis (interfaces.md M-H1)."
             )
+    for role, names in (("covariate", covariate_fields), ("facet", facet_fields)):
+        for name in names:
+            if _is_model_score_field(name):
+                raise ValueError(
+                    f"freeze_split: refusing model-score field {name!r} as a {role} -- a model "
+                    "score may never be a split, covariate, or facet/category (interfaces.md "
+                    "M-H1). Categories/covariates come from external annotation, never a model "
+                    "output."
+                )
 
     cluster_field = params.get("cluster_field", "cluster_id")
     date_field = params.get("date_field", "date")

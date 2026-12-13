@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import numpy as np
 
-from epistemic_geometry.util import as_math, rng_for
+from epistemic_geometry.util import MATH, as_math, rng_for
 
 __all__ = [
     "recover_circular_angle",
     "fit_circular_isometry",
     "apply_circular_isometry",
     "circular_corr_up_to_isometry",
+    "circular_corr_up_to_isometry_split",
     "circular_correlation",
     "circular_design",
     "fit_linear",
@@ -26,12 +27,14 @@ __all__ = [
     "auroc",
     # --- §7 additions ---
     "toroidal_corr",
+    "toroidal_corr_split",
     "principal_angles",
     "principal_angles_random_null",
     "wrap_closure",
     "delong_ci",
     "betti",
     "depth_star",
+    "peak_prominence",
     "delta_ell",
 ]
 
@@ -73,13 +76,35 @@ def circular_corr_up_to_isometry(theta_true: np.ndarray, theta_hat: np.ndarray) 
     """Mean cosine agreement after the best O(2) alignment, in [-1, 1].
 
     ~1 means the recovered angle IS the true angle up to an unimportant rotation/reflection
-    (identity up to isometry). This is the C1 identity metric. If a train/test split is wanted,
-    fit the isometry with `fit_circular_isometry` on train and score mean cos on test.
+    (identity up to isometry). This is the C1 identity metric.
+
+    WARNING (gauge fishing): this fits the O(2) gauge (s, phi0) on the SAME points it scores,
+    so on SMALL samples it inflates the null -- two *independent* angle sets score a positive
+    mean |corr| (~0.21 at N=30, ~0.13 at N=80, ~0.08 at N=200), comparable to the +-0.15 GO
+    margin. For any headline/held-out number use `circular_corr_up_to_isometry_split`, which
+    fits the gauge on TRAIN and scores on TEST (contract docs/interfaces.md 5, item 4). Keep
+    this fit+score-on-same form only for large-N invariance checks, never for a GO decision.
     """
     theta_true = np.asarray(theta_true, dtype=float)
     theta_hat = np.asarray(theta_hat, dtype=float)
     s, phi0 = fit_circular_isometry(theta_true, theta_hat)
     return float(np.mean(np.cos(theta_true - apply_circular_isometry(theta_hat, s, phi0))))
+
+
+def circular_corr_up_to_isometry_split(theta_true_tr: np.ndarray, theta_hat_tr: np.ndarray,
+                                       theta_true_te: np.ndarray, theta_hat_te: np.ndarray) -> float:
+    """Leakage-safe identity-up-to-isometry: fit the O(2) gauge on TRAIN, score on TEST.
+
+    Fits (s, phi0) that best aligns `theta_hat_tr` to `theta_true_tr`, then returns the mean
+    cosine agreement on the held-out TEST pair under that FIXED gauge. This is the form the
+    contract requires for any reported/headline C1 number: because the gauge is frozen from
+    train, it cannot fish a spurious alignment out of the test points, so under the null
+    (hat independent of truth) it sits at ~0 for any N -- unlike `circular_corr_up_to_isometry`.
+    """
+    s, phi0 = fit_circular_isometry(np.asarray(theta_true_tr, dtype=MATH),
+                                    np.asarray(theta_hat_tr, dtype=MATH))
+    aligned = apply_circular_isometry(np.asarray(theta_hat_te, dtype=MATH), s, phi0)
+    return float(np.mean(np.cos(np.asarray(theta_true_te, dtype=MATH) - aligned)))
 
 
 def circular_correlation(a: np.ndarray, b: np.ndarray) -> float:
@@ -191,6 +216,46 @@ def toroidal_corr(true2: np.ndarray, hat2: np.ndarray) -> float:
         c1 = _aligned_cos(true2[:, 1], hat2[:, perm[1]])
         best = max(best, 0.5 * (c0 + c1))
     return best
+
+
+def toroidal_corr_split(true2_tr: np.ndarray, hat2_tr: np.ndarray,
+                        true2_te: np.ndarray, hat2_te: np.ndarray) -> float:
+    """Leakage-safe toroidal identity: fit the O(2)xO(2)+swap gauge on TRAIN, score on TEST.
+
+    Chooses the factor assignment and the two per-circle O(2) gauges on the TRAIN pair, then
+    scores the mean per-factor cosine agreement on the held-out TEST pair under that FIXED
+    choice. Same rationale as `circular_corr_up_to_isometry_split`: both the per-factor gauge
+    AND the factor-swap are fished from TEST by `toroidal_corr`, so for a reported torus-identity
+    number use this split form. Returns the mean of the two aligned circular correlations.
+    """
+    true2_tr = as_math(true2_tr); hat2_tr = as_math(hat2_tr)
+    true2_te = as_math(true2_te); hat2_te = as_math(hat2_te)
+    for arr in (true2_tr, hat2_tr, true2_te, hat2_te):
+        if arr.ndim != 2 or arr.shape[1] != 2:
+            raise ValueError("toroidal_corr_split expects (N, 2) arrays")
+
+    def _gauges_and_trainscore(perm):
+        gauges, train_total = [], 0.0
+        for f in (0, 1):
+            s, phi0 = fit_circular_isometry(true2_tr[:, f], hat2_tr[:, perm[f]])
+            gauges.append((s, phi0))
+            aligned_tr = apply_circular_isometry(hat2_tr[:, perm[f]], s, phi0)
+            train_total += float(np.mean(np.cos(true2_tr[:, f] - aligned_tr)))
+        return gauges, 0.5 * train_total
+
+    # pick BOTH the factor-swap and the per-circle gauges on TRAIN (no test fishing)...
+    best_perm, best_gauges, best_train = (0, 1), None, -2.0
+    for perm in ((0, 1), (1, 0)):
+        gauges, train_score = _gauges_and_trainscore(perm)
+        if train_score > best_train:
+            best_train, best_perm, best_gauges = train_score, perm, gauges
+    # ...then score the frozen choice on TEST.
+    total = 0.0
+    for f in (0, 1):
+        s, phi0 = best_gauges[f]
+        aligned = apply_circular_isometry(hat2_te[:, best_perm[f]], s, phi0)
+        total += float(np.mean(np.cos(true2_te[:, f] - aligned)))
+    return 0.5 * total
 
 
 def principal_angles(U_truth: np.ndarray, U_conf: np.ndarray) -> np.ndarray:
@@ -345,14 +410,22 @@ def betti(points: np.ndarray, maxdim: int = 2) -> tuple:
     """Light topological signature: estimated Betti numbers `(b0, b1, ..., b_maxdim)`.
 
     LIMITATION: this is NOT persistent homology. No PH dependency (ripser/gudhi) is
-    required or used; if you need rigorous persistence, install one and replace this.
-    This estimator returns a coarse cluster-vs-circle-vs-torus signature tuned for the
-    clean geometries produced by the circular/torus blocks:
+    required or used; if you need rigorous persistence, install one and replace this. It is a
+    coarse cluster-vs-circle signature, only a heuristic, and must never be reported as a Betti
+    number:
       - b0: connected components of a kNN graph at a data-driven radius.
-      - b1/b2: detected from "ring" structure (constant radius + full angular
-        coverage + an empty centre) in the top-2 and next-2 PCA planes. A single
-        clean circle reads as (1, 1, 0), a clean 2-torus as (1, 2, 1), and an
-        unstructured blob/cluster as (1, 0, 0).
+      - b1/b2: a "ring" test (near-constant radius + full angular coverage + an empty centre)
+        applied to the top-2 and next-2 PCA planes. b1 = number of PCA planes that read as a
+        ring; b2 = 1 iff b1 >= 2 (a crude "two independent loops" proxy, NOT a cavity test).
+
+    What it can and cannot see. A single clean circle reads as (1, 1, 0) and an unstructured
+    blob as (1, 0, 0) -- those are reliable. A 2-torus is detected ONLY when its two circle
+    factors fall in SEPARATE, variance-ORDERED PCA planes (e.g. after `isa_torus_factor`, or
+    with distinct radii); a symmetric equal-radius 2-torus has degenerate (equal-variance) PCA
+    planes, so the top-2/next-2 planes are arbitrary mixtures that do NOT read as rings and it
+    reports (1, 0, 0) -- a FALSE NEGATIVE, not a torus signature. Do not use `betti` to *claim*
+    a torus; use it only as a weak circle/blob discriminator, and confirm toroidal structure
+    with `toroidal_corr` / `isa_torus_factor`.
     """
     X = as_math(points)
     if X.ndim != 2:
@@ -415,37 +488,99 @@ def _is_ring(xy: np.ndarray) -> bool:
     return radius_cv < 0.35 and full_coverage and empty_centre
 
 
-def depth_star(by_layer: dict, L: int) -> float:
-    """Fractional depth of the decodability peak (M1), robust to per-layer noise.
+def _depth_smooth(by_layer: dict):
+    """Shared front-end for depth_star / peak_prominence: sorted layers, values, and a
+    symmetric 3-point binomial smoothing of the values (edge-replicated).
 
-    `by_layer` maps raw layer index -> decodability score; `L` is the model's layer
-    count. The scores are lightly smoothed (3-point moving average) before the peak
-    is located, and the peak is refined to sub-layer resolution by parabolic
-    interpolation of its two neighbours, so a single noisy layer cannot swing the
-    estimate. Returns the peak's fractional depth `l* / (L - 1)` in [0, 1]; a peak at
-    a later layer gives a larger value.
+    The kernel [0.25, 0.5, 0.25] is SYMMETRIC, hence location-preserving: it attenuates a
+    lone 1-layer spike without shifting the position of a genuine (symmetric) peak. This is
+    deliberate -- the peak ORDERING, and therefore the SIGN of delta_ell, must not depend on
+    the smoothing kernel. (The earlier builder note that "flat averaging flipped the sign on
+    few-layer data" was a symptom of unhandled flat/tie curves, not of the kernel weights;
+    that is fixed below by explicit flat/plateau handling, so the sign is now kernel-robust --
+    see tests/test_metrics_ext.py::test_depth_star_kernel_invariant_sign.)
     """
     if not by_layer:
         raise ValueError("depth_star: empty by_layer")
-    layers = np.array(sorted(by_layer), dtype=float)
-    vals = np.array([by_layer[int(k)] for k in layers], dtype=float)
+    layers = np.array(sorted(by_layer), dtype=MATH)
+    vals = np.array([by_layer[int(k)] for k in layers], dtype=MATH)
     n = len(vals)
     if n == 1:
-        peak_layer = layers[0]
+        return layers, vals, vals.copy()
+    pad = np.r_[vals[0], vals, vals[-1]]
+    sm = 0.25 * pad[:-2] + 0.5 * pad[1:-1] + 0.25 * pad[2:]
+    return layers, vals, sm
+
+
+def peak_prominence(by_layer: dict) -> float:
+    """Relative prominence of the decodability peak, in [0, 1] -- a degeneracy flag.
+
+    Returns `spread / (spread + mad)` of the smoothed curve, where `spread = max - min`
+    and `mad` is the median absolute deviation from the median. It is ~0 for a flat /
+    degenerate (non-decodable OR decodable-everywhere) curve and approaches 1 for a sharply
+    localized peak; scale-free. `depth_star` returns the NEUTRAL midpoint 0.5 for a flat
+    curve, so the pipeline should use this to GREY OUT low-prominence cells rather than trust
+    their `depth_star` / `delta_ell` (see plan_1_complete.md 5.3 "grey under-powered cells").
+    """
+    _, _, sm = _depth_smooth(by_layer)
+    if sm.size < 2:
+        return 0.0
+    spread = float(sm.max() - sm.min())
+    if spread <= 0.0:
+        return 0.0
+    mad = float(np.median(np.abs(sm - np.median(sm))))
+    return float(spread / (spread + mad + 1e-12))
+
+
+def depth_star(by_layer: dict, L: int) -> float:
+    """Fractional depth of the decodability peak (M1), robust to per-layer noise, ties,
+    flat/degenerate curves, and the choice of smoothing kernel.
+
+    `by_layer` maps raw layer index -> decodability score; `L` is the model's layer count.
+    The curve is smoothed with a symmetric (location-preserving) 3-point kernel, then the peak
+    is located with EXPLICIT flat/tie handling:
+
+      * Perfectly flat / degenerate curve (spread == 0): returns the NEUTRAL midpoint 0.5.
+        A constant decodability profile has no localized peak; returning 0.5 (never the
+        shallow end) stops a non-decodable OR decodable-everywhere target from masquerading as
+        an 'early' peak and manufacturing a negative `delta_ell` in the headline direction.
+        The OLD estimator used `argmax`, which returns the FIRST index on a tie and so mapped
+        every flat curve to depth 0.0 -- a systematic thumb on the scale toward delta_ell < 0.
+      * Near-tie / top-plateau: the peak is the MEAN index of all layers within a small
+        tolerance of the max (so a flat top-plateau -> its midpoint, a saturation-like
+        reading), not the first such layer.
+      * A single sharp peak is refined to sub-layer resolution by parabolic interpolation.
+
+    Returns the peak's fractional depth `l* / (L - 1)` in [0, 1]; a later peak gives a larger
+    value. Operates entirely in FRACTIONAL depth (raw layer indices are mapped through the
+    model's own layer count), so it is commensurable across models with different L. Pair with
+    `peak_prominence` to grey out degenerate cells.
+    """
+    layers, _, sm = _depth_smooth(by_layer)
+    n = len(sm)
+    denomL = max(int(L) - 1, 1)
+    if n == 1:
+        return float(np.clip(layers[0] / denomL, 0.0, 1.0))
+    vmax = float(sm.max())
+    spread = vmax - float(sm.min())
+    if spread <= 0.0:
+        # flat / degenerate: no localized peak -> neutral midpoint, never the shallow end.
+        return 0.5
+    # explicit near-tie / plateau handling (replaces argmax's first-index / shallow bias):
+    # average the indices of ALL layers within a small tolerance of the smoothed max.
+    tol = 1e-9 + 1e-3 * spread
+    near = np.where(sm >= vmax - tol)[0]
+    if near.size > 1:
+        peak_idx = float(near.mean())
     else:
-        # center-weighted 3-point smoothing with edge replication (denoise without
-        # washing out a genuinely sharp peak on few-layer models)
-        pad = np.r_[vals[0], vals, vals[-1]]
-        sm = 0.25 * pad[:-2] + 0.5 * pad[1:-1] + 0.25 * pad[2:]
-        i = int(np.argmax(sm))
+        i = int(near[0])
         peak_idx = float(i)
         if 0 < i < n - 1:
             denom = sm[i - 1] - 2 * sm[i] + sm[i + 1]
             if denom < 0:  # concave -> genuine interior peak
                 delta = 0.5 * (sm[i - 1] - sm[i + 1]) / denom
                 peak_idx = i + float(np.clip(delta, -1.0, 1.0))
-        peak_layer = float(np.interp(peak_idx, np.arange(n, dtype=float), layers))
-    denomL = max(int(L) - 1, 1)
+    peak_layer = float(np.interp(peak_idx, np.arange(n, dtype=MATH), layers))
     return float(np.clip(peak_layer / denomL, 0.0, 1.0))
 
 
@@ -455,5 +590,11 @@ def delta_ell(truth_by_layer: dict, score_by_layer: dict, L: int) -> float:
     Negative when the truth coordinate peaks EARLIER (shallower) than the model's
     self-confidence signal; positive when truth peaks later. Both peaks are located
     with `depth_star` on the SAME layer count `L`.
+
+    Caveat: `delta_ell` is only meaningful when BOTH curves have a localized peak. A flat /
+    degenerate curve contributes `depth_star = 0.5` (the neutral midpoint), so the gap no
+    longer collapses to a spurious strong-negative value -- but such a cell should still be
+    GREYED OUT upstream using `peak_prominence(truth_by_layer)` and
+    `peak_prominence(score_by_layer)` (plan 5.3), not reported as a headline Delta-ell.
     """
     return depth_star(truth_by_layer, L) - depth_star(score_by_layer, L)

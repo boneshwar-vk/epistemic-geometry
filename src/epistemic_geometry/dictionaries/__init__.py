@@ -35,17 +35,37 @@ _LOG2E = np.log2(np.e)
 # --------------------------------------------------------------------------- #
 # Description-length helpers (shared bit accounting; never counts width)
 # --------------------------------------------------------------------------- #
-def _residual_bits_per_sample(resid: np.ndarray) -> float:
-    """Gaussian coding cost of the reconstruction residual, in bits per sample.
+def _residual_bits_per_sample(resid: np.ndarray, signal: np.ndarray) -> float:
+    """Coding cost of the reconstruction residual, in bits per sample, referenced to the
+    SAME quantization precision the value-bits use (`Q_BITS`) and to the signal's own scale.
 
-    Per element ~ 0.5*log2(2*pi*e*sigma^2); summed over the d output dims. A 1.0 floor
-    inside the variance keeps it non-negative and avoids -inf when reconstruction is
-    (near) perfect, so a better reconstruction always costs fewer (never negative) bits.
+    WHY NOT a bare Gaussian differential entropy (the old `0.5*d*log2(2*pi*e*var + 1.0)`):
+    differential entropy grows only LOGARITHMICALLY with the residual variance, while the code
+    bits a dictionary saves by dropping a coordinate are LINEAR. So a curved block could DUMP
+    real variance into a log-cheap residual and still "win at equal bits" even on data whose
+    geometry it does not match (an r2=0.79 CircularBlock beating an r2=1.0 TopKSAE on a
+    Euclidean blob) -- the matched-bits control would be vacuous. The arbitrary `+1.0` floor
+    was absolute (not scale-free) and made any residual below ~0.1 variance nearly free.
+
+    Fair accounting: describe the residual to the same per-dimension resolution to which the
+    retained coefficients are quantized. With `Q_BITS` bits per coordinate over a dynamic range
+    set by the signal's own std, the quantization step is `delta^2 = var(signal) / 2^(2*Q_BITS)`.
+    Residual bits per dim = `0.5 * max(log2(var_resid / delta^2), 0)`, floored at 0 once the
+    residual drops below that resolution (already perfect to the coding precision). This is
+    scale-free (invariant to rescaling X), never negative, and a dictionary that leaves
+    variance unmodelled now pays for it in the SAME currency as the code it saved -- so curved
+    beats flat ONLY when it genuinely reconstructs as well (see
+    tests/test_dictionaries.py::test_matched_bits_fair_on_mismatched_geometry).
     """
     resid = as_math(resid)
+    signal = as_math(signal)
     d = resid.shape[1]
-    var = float(np.mean(resid ** 2))
-    return 0.5 * d * float(np.log2(2 * np.pi * np.e * var + 1.0))
+    var_resid = float(np.mean(resid ** 2))
+    sig_var = float(np.mean((signal - signal.mean(axis=0)) ** 2))
+    delta2 = sig_var / float(2 ** (2 * Q_BITS))
+    if delta2 <= 0.0 or var_resid <= delta2:
+        return 0.0
+    return 0.5 * d * float(np.log2(var_resid / delta2))
 
 
 def _mse_r2(X: np.ndarray, X_hat: np.ndarray) -> tuple:
@@ -182,7 +202,7 @@ class TopKSAE:
         k_eff = float((codes != 0).sum()) / X.shape[0]
         idx_bits = k_eff * float(np.log2(max(self.width, 2)))
         val_bits = k_eff * Q_BITS
-        return idx_bits + val_bits + _residual_bits_per_sample(X - X_hat)
+        return idx_bits + val_bits + _residual_bits_per_sample(X - X_hat, X)
 
 
 # --------------------------------------------------------------------------- #
@@ -268,7 +288,7 @@ class EuclideanBlock:
         g_eff = float(active_groups.sum()) / X.shape[0]
         idx_bits = g_eff * float(np.log2(max(self.n_groups, 2)))
         val_bits = g_eff * self.b * Q_BITS
-        return idx_bits + val_bits + _residual_bits_per_sample(X - X_hat)
+        return idx_bits + val_bits + _residual_bits_per_sample(X - X_hat, X)
 
 
 # --------------------------------------------------------------------------- #
@@ -336,7 +356,7 @@ class CircularBlock:
         X = as_math(X)
         X_hat = self.decode(self.encode(X))
         val_bits = self.n_groups * 1 * Q_BITS              # one angle per circle (intrinsic dim 1)
-        return val_bits + _residual_bits_per_sample(X - X_hat)
+        return val_bits + _residual_bits_per_sample(X - X_hat, X)
 
 
 class TorusBlock:
@@ -406,7 +426,7 @@ class TorusBlock:
         X = as_math(X)
         X_hat = self.decode(self.encode(X))
         val_bits = self.n_groups * 2 * Q_BITS              # two angles per torus
-        return val_bits + _residual_bits_per_sample(X - X_hat)
+        return val_bits + _residual_bits_per_sample(X - X_hat, X)
 
 
 # --------------------------------------------------------------------------- #

@@ -151,11 +151,28 @@ class CacheWriter:
             self._has_pair = True
 
     def finalize(self, split_hash: str, code_sha: str) -> dict:
-        """Write memmaps, meta.parquet and MANIFEST.json (with per-file sha256). Returns manifest."""
+        """Write memmaps, meta.parquet and MANIFEST.json (with per-file sha256). Returns manifest.
+
+        Split-before-anything (plumbing contract #4/#8): a cache may not be written without a
+        frozen split hash present, and complete run metadata (code_sha) must accompany every
+        artifact. Both are therefore required non-empty here -- a cache produced without a frozen
+        split is a correctness bug, not a convenience.
+        """
         if self._finalized:
             raise RuntimeError("CacheWriter already finalized")
         if self._n_rows == 0:
             raise ValueError("finalize: no rows added")
+        if not str(split_hash or "").strip():
+            raise ValueError(
+                "finalize: a non-empty split_hash is required -- nothing may be cached before a "
+                "frozen, hashed split exists (plumbing contract #4: split-before-anything). Pass "
+                "the SplitManifest.content_sha256 of the frozen split."
+            )
+        if not str(code_sha or "").strip():
+            raise ValueError(
+                "finalize: a non-empty code_sha is required -- every cached artifact records its "
+                "producing code SHA (plumbing contract #8: complete run metadata)."
+            )
         os.makedirs(os.path.join(self.model_dir, "single"), exist_ok=True)
 
         written: list[str] = []  # relative paths for sha256
@@ -221,6 +238,28 @@ class CacheReader:
     def meta(self) -> pd.DataFrame:
         return self._meta.copy()
 
+    def verify_integrity(self) -> bool:
+        """Recompute every cached file's sha256 and check it against the MANIFEST (never silent).
+
+        Returns True iff all on-disk files match their recorded digest. Raises ValueError naming the
+        first mismatching / missing file otherwise. This is the cache's MANIFEST-integrity gate
+        (plumbing contract #5/#8): a tampered or truncated cache is caught before any fit reads it.
+        """
+        sha = self.manifest.get("sha256") or {}
+        if not sha:
+            raise ValueError("MANIFEST carries no sha256 block; cannot verify integrity.")
+        for rel, recorded in sha.items():
+            path = os.path.join(self.model_dir, rel.replace("/", os.sep))
+            if not os.path.exists(path):
+                raise ValueError(f"cache integrity: file {rel!r} recorded in MANIFEST is missing.")
+            actual = _sha256_file(path)
+            if actual != recorded:
+                raise ValueError(
+                    f"cache integrity: sha256 mismatch for {rel!r} (MANIFEST {recorded}, on-disk "
+                    f"{actual}); the cache was modified after finalize()."
+                )
+        return True
+
     def _single_mm(self, layer: int) -> np.ndarray:
         path = os.path.join(self.model_dir, "single", f"layer_{layer}.f16.npy")
         return np.load(path, mmap_mode="r")
@@ -263,45 +302,93 @@ class CacheReader:
         acts = as_math(np.asarray(mm[sel]))
         return acts, idx.iloc[sel].reset_index(drop=True)
 
-    def _keys_and_rows(self):
-        """Residue join keys (chain_id, auth_resi, insertion_code) -> global_row_index (first seen)."""
+    def _join_index(self):
+        """Residue join index for :meth:`align`.
+
+        Returns ``(ordered_keys, poly, dup, all_keys, lig_keys, mod_keys)`` where a key is
+        ``(chain_id, auth_resi, insertion_code)``:
+        - ``ordered_keys`` -- every row's key in stored order (A/B ordering for the match).
+        - ``poly``         -- {key: global_row_index} for POLYMER residues only (first occurrence);
+                              ligand/modified rows are deliberately excluded -- they are never
+                              residue-joinable and must be reported as dropped, never matched (M-S8).
+        - ``dup``          -- set of polymer keys that occur on MORE THAN ONE row (ambiguous: a join
+                              would be arbitrary, so these are refused from the match and reported).
+        - ``all_keys``     -- set of every key (polymer + ligand + modified), for the coverage union.
+        - ``lig_keys``/``mod_keys`` -- keys carrying a ligand / modified-residue row (for reasons).
+
+        This is the #1 silent-correctness guard: a ligand exploded into many atom rows (all sharing
+        one residue key), a modified residue, or an insertion-coded residue must not be silently
+        collapsed onto, or matched against, an unrelated residue in the other cache.
+        """
         m = self._meta
-        keys = list(zip(m["chain_id"].tolist(),
-                        m["auth_resi"].tolist(),
-                        m["insertion_code"].fillna("").tolist()))
+        chain = m["chain_id"].tolist()
+        resi = m["auth_resi"].tolist()
+        ins = m["insertion_code"].fillna("").tolist()
         gri = m["global_row_index"].tolist()
-        key2row: dict = {}
-        for k, r in zip(keys, gri):
-            key2row.setdefault(k, int(r))
-        return keys, key2row, m
+        is_lig = m["is_ligand"].fillna(False).astype(bool).tolist()
+        is_mod = m["is_modified"].fillna(False).astype(bool).tolist()
+
+        ordered_keys = list(zip(chain, resi, ins))
+        poly: dict = {}
+        dup: set = set()
+        all_keys: set = set()
+        lig_keys: set = set()
+        mod_keys: set = set()
+        for k, r, lig, mod in zip(ordered_keys, gri, is_lig, is_mod):
+            all_keys.add(k)
+            if lig:
+                lig_keys.add(k)
+                continue  # ligand row: not residue-joinable
+            if mod:
+                mod_keys.add(k)
+                continue  # modified residue: not joined (interface-biasing drop, M-S8)
+            if k in poly:
+                dup.add(k)  # duplicate polymer key -> ambiguous, refuse to match
+            else:
+                poly[k] = int(r)
+        return ordered_keys, poly, dup, all_keys, lig_keys, mod_keys
 
     def align(self, other: "CacheReader") -> AlignResult:
-        """Residue intersection of two caches + a coverage report + dropped-counts (never silent)."""
-        keys_a, k2r_a, meta_a = self._keys_and_rows()
-        keys_b, k2r_b, meta_b = other._keys_and_rows()
-        set_a, set_b = set(k2r_a), set(k2r_b)
-        common_ordered = [k for k in dict.fromkeys(keys_a) if k in set_b]  # A order, deduped
+        """Residue intersection of two caches + a coverage report + dropped-counts (never silent).
 
-        rows_a = np.array([k2r_a[k] for k in common_ordered], dtype=int)
-        rows_b = np.array([k2r_b[k] for k in common_ordered], dtype=int)
+        Only POLYMER residues are matched. Ligand and modified residues -- and ambiguous
+        (duplicated) residue keys -- are excluded from the match and reported in ``dropped`` with a
+        reason, so nothing is silently mis-joined or dropped (M-S8). ``coverage`` is the Jaccard
+        overlap of the two full residue key-sets (matched polymer residues / union of all keys).
+        """
+        keys_a, poly_a, dup_a, all_a, lig_a, mod_a = self._join_index()
+        _keys_b, poly_b, dup_b, all_b, lig_b, mod_b = other._join_index()
 
-        union = set_a | set_b
+        ambiguous = dup_a | dup_b
+        # matched set: polymer residues present (unambiguously) in BOTH, in A's stored order
+        common_ordered = [
+            k for k in dict.fromkeys(keys_a)
+            if k in poly_a and k in poly_b and k not in ambiguous
+        ]
+        rows_a = np.array([poly_a[k] for k in common_ordered], dtype=int)
+        rows_b = np.array([poly_b[k] for k in common_ordered], dtype=int)
+
+        union = all_a | all_b
         coverage = (len(common_ordered) / len(union)) if union else 1.0
 
-        # classify everything NOT matched, by reason, using the side that carries the key
-        flags_a = meta_a.set_index("global_row_index")[["is_ligand", "is_modified"]]
-        flags_b = meta_b.set_index("global_row_index")[["is_ligand", "is_modified"]]
-        dropped = {"ligand": 0, "modified": 0, "crop": 0,
-                   "a_only": len(set_a - set_b), "b_only": len(set_b - set_a),
-                   "n_common": len(common_ordered), "n_a": len(set_a), "n_b": len(set_b)}
-        for k in (set_a - set_b):
-            f = flags_a.loc[k2r_a[k]]
-            dropped["ligand" if bool(f["is_ligand"]) else
-                    "modified" if bool(f["is_modified"]) else "crop"] += 1
-        for k in (set_b - set_a):
-            f = flags_b.loc[k2r_b[k]]
-            dropped["ligand" if bool(f["is_ligand"]) else
-                    "modified" if bool(f["is_modified"]) else "crop"] += 1
+        common_set = set(common_ordered)
+        lig_any = lig_a | lig_b
+        mod_any = mod_a | mod_b
+        dropped = {"ligand": 0, "modified": 0, "crop": 0, "ambiguous": 0,
+                   "a_only": len(all_a - all_b), "b_only": len(all_b - all_a),
+                   "n_common": len(common_ordered), "n_a": len(all_a), "n_b": len(all_b)}
+        for k in union:
+            if k in common_set:
+                continue  # matched polymer residue
+            # classify the drop by reason (ligand > modified > ambiguous > crop)
+            if k in lig_any:
+                dropped["ligand"] += 1
+            elif k in mod_any:
+                dropped["modified"] += 1
+            elif k in ambiguous:
+                dropped["ambiguous"] += 1
+            else:
+                dropped["crop"] += 1  # a plain polymer residue present on only one side
 
         return AlignResult(rows_a=rows_a, rows_b=rows_b, coverage=float(coverage), dropped=dropped)
 
